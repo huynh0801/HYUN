@@ -86,12 +86,12 @@ fn windows(dir: &Path) -> Result<ToastNotifier> {
     if let Some(w) = WINDOWS.with_borrow(|w| w.clone()) {
         return Ok(w);
     }
-    let icon = dir.join("notifikasi.png");
+    let icon = dir.join("notifikasi-hyun.png");
     if !icon.exists() {
         let _ = std::fs::write(&icon, include_bytes!("../assets/icon.png"));
     }
     let key = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{APP}"));
-    for (name, v) in [(h!("DisplayName"), "Madify".to_string()), (h!("IconUri"), icon.display().to_string())] {
+    for (name, v) in [(h!("DisplayName"), "HYUN".to_string()), (h!("IconUri"), icon.display().to_string())] {
         let v: Vec<u16> = v.encode_utf16().chain([0]).collect();
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, name, REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2) }.ok()?;
     }
@@ -209,6 +209,8 @@ pub fn answer(n: usize, clicked: bool) -> Option<Goal> {
 /// Without Madify a click would do nothing, so nothing stays behind in the notification center.
 pub fn clear() {
     close(|_| true);
+    // Release the WinRT notifier on the UI thread before Windows tears down TLS.
+    WINDOWS.set(None);
 }
 
 /// `https://example.com` from a full address.

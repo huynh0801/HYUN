@@ -29,6 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "dl.rs"]
 pub(crate) mod dl;
+#[path = "elements.rs"]
+pub(crate) mod elements;
 #[path = "ext.rs"]
 mod ext;
 #[path = "intro.rs"]
@@ -119,8 +121,14 @@ pub enum Ev {
     Loading(u64),
     /// Finished loading: whether it worked, and the engine's error code.
     Loaded(u64, bool, i32),
+    HeapCleaned(u64, Instant),
     Nav(u64, bool, bool),
     Favicon(u64, Option<Image>, Vec<u8>),
+    SiteMode(u64, String, crate::shield::Mode),
+    ShieldReady(bool),
+    ShieldFirst(u64),
+    ListenReady(u64, bool),
+    ListenStatus(u64, engine::Listen),
     Audio(u64, bool),
     Download(u64, i32),
     PageFullscreen(u64, bool),
@@ -147,6 +155,9 @@ pub enum Ev {
     PageMenu(u64, engine::PageMenu),
     PagePick(Rc<engine::PageAsk>, i32),
     PageMore(engine::PageMenu),
+    ApplyElements(u64),
+    PickElement(u64, String, POINT),
+    EditElements(u64, String, elements::Edit),
     /// A website asks to show notifications, the user allows it (or takes that back), one arrives, and the user
     /// clicks or closes it.
     NoteAsk(u64, engine::NoteAsk, String, bool),
@@ -323,6 +334,7 @@ pub enum Modal {
     PageMenu(u64, engine::PageMenu),
     GroupMenu(u64),
     ProfileMenu,
+    ShieldMenu,
     MarkMenu(usize),
     /// Folder contents, folder options, and the choice of a destination folder.
     FolderList(usize),
@@ -373,7 +385,7 @@ pub const SEEK_ID: i32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
-    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, Omni, Tool(u8),
+    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Listen, SiteShield, Menu, Omni, Tool(u8),
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
@@ -383,14 +395,15 @@ enum Hit {
 enum Page { Web, Home, History, Bookmarks, Settings, Memory, Downloads, Extensions }
 
 impl Page {
-    const INTERNAL: [(Page, &'static str, &'static str); 7] = [
-        (Page::Home, "madify://home", "Tab baru"),
-        (Page::History, "madify://history", "Riwayat"),
-        (Page::Bookmarks, "madify://bookmarks", "Bookmark"),
-        (Page::Settings, "madify://settings", "Pengaturan"),
-        (Page::Memory, "madify://memory", "Pemakaian memori"),
-        (Page::Downloads, "madify://downloads", "Unduhan"),
-        (Page::Extensions, "madify://extensions", "Ekstensi"),
+    // Preserve legacy session URLs. The last column is the public address.
+    const INTERNAL: [(Page, &'static str, &'static str, &'static str); 7] = [
+        (Page::Home, "madify://home", "Tab baru", "hyun://home"),
+        (Page::History, "madify://history", "Riwayat", "hyun://history"),
+        (Page::Bookmarks, "madify://bookmarks", "Bookmark", "hyun://bookmarks"),
+        (Page::Settings, "madify://settings", "Pengaturan", "hyun://settings"),
+        (Page::Memory, "madify://memory", "Pemakaian memori", "hyun://memory"),
+        (Page::Downloads, "madify://downloads", "Unduhan", "hyun://downloads"),
+        (Page::Extensions, "madify://extensions", "Ekstensi", "hyun://extensions"),
     ];
     fn from_url(u: &str) -> Page {
         let u = u.trim_end_matches('/').to_ascii_lowercase();
@@ -405,8 +418,30 @@ impl Page {
         };
         Self::INTERNAL.iter().find(|p| p.1 == u).map_or(Page::Home, |p| p.0)
     }
-    fn info(self) -> Option<&'static (Page, &'static str, &'static str)> {
+    fn info(self) -> Option<&'static (Page, &'static str, &'static str, &'static str)> {
         Self::INTERNAL.iter().find(|p| p.0 == self)
+    }
+}
+
+/// Give the last foreground page a short grace period for back-and-forth switches.
+/// Use tab IDs, not indices: the user can reorder or close tabs during the grace period.
+#[derive(Default)]
+struct RecentTab(Option<(u64, Instant)>);
+
+impl RecentTab {
+    const GRACE: Duration = Duration::from_secs(15);
+
+    fn remember(&mut self, id: u64, now: Instant) {
+        self.0 = Some((id, now + Self::GRACE));
+    }
+
+    fn keep(&mut self, now: Instant, pressure: bool) -> Option<u64> {
+        let (id, until) = self.0?;
+        if pressure || now >= until {
+            self.0 = None;
+            return None;
+        }
+        Some(id)
     }
 }
 
@@ -453,21 +488,95 @@ struct Tab {
     /// A new page has just appeared, so a zoom change comes from the engine and not from the user.
     zoom_due: bool,
     tidied: Option<Instant>,
+    // Separate the maintenance cooldown from a short-lived foreground memory target.
+    eco_since: Option<Instant>,
 }
 
 impl Tab {
+    fn new(id: u64, url: &str, title: &str, blank: String, icon: Option<Rc<Image>>) -> Self {
+        let internal = url.starts_with("madify://");
+        Self {
+            id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0,
+            page: if internal { Page::from_url(url) } else { Page::Web },
+            url: if internal { String::new() } else { url.into() },
+            title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
+            icon,
+            view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
+            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
+            translated: false, translating: false, tidy: 0, zoom_due: false, tidied: None, eco_since: None,
+        }
+    }
+
     fn forget_media(&mut self) {
         self.media = Vec::new();
         self.media_wait = 0;
     }
     /// `awake`: sites that must not be put to sleep.
     fn can_sleep(&self, awake: &[String]) -> bool {
-        !store::on_site(awake, &self.url) && !self.shown && !self.pinned && !self.audio && !self.pip && !self.loading && self.downloads == 0 && self.view.as_ref().is_some_and(|v| !v.suspended)
+        self.view.as_ref().is_some_and(|v| !v.suspended) && self.idle_candidate(awake)
     }
+
+    // Match the actual page, including YouTube's in-page navigations. Don't lower the
+    // target during startup or when a video has been detached into a PiP window.
+    fn eco_allowed(&self, set: &Settings) -> bool {
+        if self.loading || self.pip || self.downloads != 0 || self.translating || self.err.is_some()
+            || self.page != Page::Web || store::on_site(&set.awake, &self.url) {
+            return false;
+        }
+        if set.web_eco {
+            return self.url.starts_with("https://") || self.url.starts_with("http://");
+        }
+        set.youtube_eco && self.youtube_watch()
+    }
+
+    fn youtube_watch(&self) -> bool {
+        engine::youtube_watch(&self.url)
+    }
+
+    // A memory target can trim the working set without freeing the JS heap.
+    // Keep the normal post-load collection for idle documents, but spare media.
+    fn media_active(&self) -> bool {
+        self.audio || self.pip || !self.media.is_empty() || self.youtube_watch()
+    }
+
+    // Return to normal on the next sync after the pulse (at most one 5s tick).
+    // A newly foregrounded tab must never inherit a background cleanup.
+    fn eco_active(&self, set: &Settings, now: Instant) -> bool {
+        self.tidy == 0 && self.eco_since.is_some_and(|at| self.seen <= at && now.saturating_duration_since(at) < Duration::from_secs(2))
+            && self.eco_allowed(set)
+    }
+
+    fn after_collection(&mut self, set: &Settings, started: Instant, now: Instant) {
+        if self.shown && self.tidied == Some(started) && self.seen <= started && self.tidy == 0
+            && now.saturating_duration_since(started) < Duration::from_secs(2)
+            && self.eco_allowed(set) && !self.media_active() {
+            self.eco_since = Some(now);
+        }
+    }
+
+    // Reclaim again only under sustained pressure, with a long cooldown for busy SPAs.
+    fn needs_reclaim(&self, set: &Settings, now: Instant) -> bool {
+        set.web_eco && self.shown && self.tidy == 0 && !self.media_active()
+            && self.tidied.is_some_and(|at| now.saturating_duration_since(at.max(self.seen)) >= Duration::from_secs(90))
+            && self.eco_allowed(set)
+    }
+
+    fn idle_candidate(&self, awake: &[String]) -> bool {
+        !self.shown && !self.pinned && !self.audio && !self.pip && !self.loading && self.downloads == 0 && !store::on_site(awake, &self.url)
+    }
+    fn session_url(&self) -> &str {
+        self.page.info().map_or(&self.url, |p| p.1)
+    }
+
+    fn matches_saved(&self, saved: &store::SavedTab) -> bool {
+        self.session_url() == saved.url && self.title == saved.title
+            && self.pinned == saved.pinned && self.group == saved.group
+    }
+
     fn address(&self) -> &str {
         match self.page.info() {
             Some((Page::Home, ..)) => "",
-            Some(p) => p.1,
+            Some(p) => p.3,
             None if self.url == "about:blank" => "",
             None if !self.blank.is_empty() && self.url.starts_with(&self.blank) => "",
             None => &self.url,
@@ -550,13 +659,16 @@ pub struct App {
     walls_all: bool,
     history: Vec<Visit>,
     history_dirty: bool,
-    saved_session: String,
+    saved_session: Option<Session>,
+    elements: elements::Rules,
+    private_elements: elements::Rules,
     save_warned: bool,
     env: Option<Env>,
     env_creating: bool,
     last_death: Option<Instant>,
     tabs: Vec<Tab>,
     active: usize,
+    recent: RecentTab,
     next_id: u64,
     closed: Vec<(String, String)>,
     /// Site logos by host, read from disk when first drawn; see `logo`. `None`: this site has no saved logo.
@@ -574,6 +686,8 @@ pub struct App {
     fonts: Fonts,
     pub dark: bool,
     edit_brush: HBRUSH,
+    /// Only set while drawing the bars. The native address edit keeps its theme colors.
+    bar_ink: Option<Colors>,
     hits: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -586,6 +700,8 @@ pub struct App {
     scroll: i32,
     typed: bool,
     shown_url: (u64, String),
+    edit_bounds: Option<(i32, i32, i32, i32)>,
+    shown_title: Option<String>,
     sugg: Vec<Bookmark>,
     /// The last text typed in the address box, without the part Madify added.
     last_typed: String,
@@ -673,6 +789,7 @@ pub struct App {
     /// Extensions being downloaded.
     ext_busy: Option<String>,
     /// The extension list has been matched with the running engine.
+    shield_pending: Option<(u64, String, crate::shield::Sites)>,
     ext_synced: bool,
     /// The ad blocker package is being unpacked; the answer tells whether its content is new.
     blocker: Option<std::thread::JoinHandle<Option<bool>>>,
@@ -742,7 +859,8 @@ impl App {
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
         let home = dir.clone();
-        let blocker = Some(std::thread::spawn(move || crate::blocker::prepare(&home)));
+        let sites = crate::shield::load(&dir);
+        let blocker = Some(std::thread::spawn(move || crate::blocker::prepare(&home, &sites, private)));
         engine::STILL.set(set.no_autoplay);
         engine::ASK.set(set.ask_dl);
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
@@ -775,15 +893,18 @@ impl App {
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
             pass_in: None,
             zooms: load(&dir, "zoom.json").unwrap_or_default(),
+            elements: elements::load_rules(&dir, private),
             dir,
             history_dirty: false,
-            saved_session: String::new(),
+            saved_session: None,
+            private_elements: HashMap::new(),
             save_warned: false,
             env: None,
             env_creating: false,
             last_death: None,
             tabs: vec![],
             active: 0,
+            recent: RecentTab::default(),
             next_id: 1,
             closed: vec![],
             icons: Default::default(),
@@ -796,6 +917,7 @@ impl App {
             fonts: Fonts::new(size),
             dark: true,
             edit_brush: HBRUSH::default(),
+            bar_ink: None,
             hits: vec![],
             hover: None,
             pressed: None,
@@ -806,6 +928,8 @@ impl App {
             scroll: 0,
             typed: false,
             shown_url: (0, "\0".into()),
+            edit_bounds: None,
+            shown_title: None,
             sugg: vec![],
             last_typed: String::new(),
             fill: None,
@@ -860,6 +984,7 @@ impl App {
             exts: vec![],
             ext_pop: None, grab: String::new(), lean: false, soft: false,
             ext_busy: None,
+            shield_pending: None,
             ext_synced: false,
             blocker,
             ext_asked: None,
@@ -916,7 +1041,7 @@ impl App {
         v * self.dpi / 96
     }
     fn col(&self) -> Colors {
-        colors(self.set.accent, self.dark, self.black())
+        self.bar_ink.unwrap_or_else(|| colors(self.set.accent, self.dark, self.black()))
     }
     fn black(&self) -> bool {
         self.set.mode == 3
@@ -1036,12 +1161,11 @@ impl App {
     fn lift(&self) -> i32 {
         if self.set.side_tabs { self.s(40) } else { 0 }
     }
-    /// How much is trimmed above the toolbar in compact mode.
+    /// Horizontal tab height also shifts the toolbar and the draggable title area.
     fn trim(&self) -> i32 {
         match (self.set.compact, self.set.side_tabs) {
-            (false, _) => 0,
-            (true, false) => self.s(9),
-            (true, true) => self.s(2),
+            (compact, false) => self.s(if compact { 9 } else { 0 }) - self.s(self.set.bar_style.height_delta()),
+            (compact, true) => self.s(if compact { 2 } else { 0 }),
         }
     }
     /// Top edge of the toolbar buttons.
@@ -1152,27 +1276,22 @@ impl App {
     // ---- tabs ----
 
     fn add_tab(&mut self, url: &str, title: &str) -> usize {
-        let internal = url.starts_with("madify://");
         let id = self.next_id;
         self.next_id += 1;
         let blank = self.ext_newtab().filter(|u| u == url).unwrap_or_default();
         let title = if blank.is_empty() { title } else { tr("Tab baru") };
-        self.tabs.push(Tab {
-            id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0,
-            page: if internal { Page::from_url(url) } else { Page::Web },
-            url: if internal { String::new() } else { url.into() },
-            title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
-            icon: self.logo(host_of(url)),
-            view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
-            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
-            translated: false, translating: false, tidy: 0, zoom_due: false, tidied: None,
-        });
+        self.tabs.push(Tab::new(id, url, title, blank, self.logo(host_of(url))));
         self.tabs.len() - 1
     }
 
     fn activate(&mut self, i: usize) {
         let i = i.min(self.tabs.len() - 1);
-        self.cur().seen = Instant::now();
+        let now = Instant::now();
+        let old = &mut self.tabs[self.active];
+        old.seen = now;
+        if i != self.active && old.shown {
+            self.recent.remember(old.id, now);
+        }
         self.active = i;
         if self.tabs[i].group != 0 {
             if let Some(g) = self.groups.get_mut(self.tabs[i].group as usize - 1) {
@@ -1284,7 +1403,7 @@ impl App {
         if let Err(e) = self.start_env() {
             self.env_failed(&e);
         } else if !self.private && (self.grab != self.want_grab() || self.engine_differs()) {
-            self.modals.push(Modal::Msg(tr("Setelan mesin web belum berlaku karena jendela privat masih terbuka. Tutup jendela privat, lalu buka ulang Madify.").into()));
+            self.modals.push(Modal::Msg(tr("Setelan mesin web belum berlaku karena jendela privat masih terbuka. Tutup jendela privat, lalu buka ulang HYUN.").into()));
         }
     }
 
@@ -1571,7 +1690,7 @@ impl App {
         let ok = store::save(dir, name, v);
         if !ok && !*warned {
             *warned = true;
-            modals.push(Modal::Msg(tr("Data Madify gagal disimpan. Periksa ruang kosong di disk.").into()));
+            modals.push(Modal::Msg(tr("Data HYUN gagal disimpan. Periksa ruang kosong di disk.").into()));
         }
         ok
     }
@@ -1632,26 +1751,31 @@ impl App {
                 !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
         }
         // Ember tabs are never written to disk.
+        let active = self.tabs[..self.active].iter().filter(|t| t.burn.is_none()).count();
+        let tabs = self.tabs.iter().filter(|t| t.burn.is_none());
+        // Unchanged sessions are common on the five-second maintenance tick. Compare
+        // borrowed strings, avoiding a clone and a full JSON serialization every time.
+        if let Some(saved) = &self.saved_session {
+            let mut old = saved.tabs.iter();
+            if active == saved.active && saved.groups == self.groups
+                && tabs.clone().all(|t| old.next().is_some_and(|s| t.matches_saved(s))) && old.next().is_none() {
+                return;
+            }
+        }
         let s = Session {
-            tabs: self
-                .tabs
-                .iter()
-                .filter(|t| t.burn.is_none())
+            tabs: tabs
                 .map(|t| store::SavedTab {
-                    url: t.page.info().map_or(t.url.clone(), |p| p.1.into()),
+                    url: t.session_url().to_owned(),
                     title: t.title.clone(),
                     pinned: t.pinned,
                     group: t.group,
                 })
                 .collect(),
-            active: self.tabs[..self.active].iter().filter(|t| t.burn.is_none()).count(),
+            active,
             groups: self.groups.clone(),
         };
-        let raw = serde_json::to_string(&s).unwrap_or_default();
-        if raw != self.saved_session
-            && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s)
-        {
-            self.saved_session = raw;
+        if Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s) {
+            self.saved_session = Some(s);
         }
     }
 
@@ -1723,8 +1847,57 @@ impl App {
 
     // ---- events ----
 
+    fn set_site_mode(&mut self, id: u64, host: String, mode: crate::shield::Mode) {
+        use crate::shield;
+        let tab = &self.tabs[self.active];
+        if !self.set.adblock || tab.id != id || self.shield_pending.is_some() { return; }
+        let Some(view) = &tab.view else { return };
+        if shield::host(&view.source()) != Some(&host) || shield::mode(&tab.url) == mode { return; }
+        let prev = shield::current();
+        let mut sites = prev.clone();
+        if mode == shield::Mode::Full { sites.remove(&host); } else { sites.insert(host.clone(), mode); }
+        let reload = if self.private { Some(false) } else {
+            crate::blocker::home().and_then(|dir| shield::configure(dir, &sites))
+        };
+        if reload.is_none() || (!self.private && !store::save(&self.dir, shield::FILE, &sites)) {
+            if let Some(dir) = crate::blocker::home() { shield::configure(dir, &prev); }
+            self.modals.push(Modal::Msg(tr("Gagal mengubah pelindung situs").into()));
+            return;
+        }
+        self.shield_pending = Some((id, host, prev));
+        shield::install(sites);
+        for tab in &self.tabs {
+            if let Some(v) = &tab.view { v.shield_script(); }
+        }
+        if let (Some(true), Some(dir)) = (reload, crate::blocker::home()) {
+            view.refresh_shield(dir, None);
+        } else {
+            post(Ev::ShieldReady(true));
+        }
+    }
+
+    fn shield_ready(&mut self, ok: bool) {
+        let Some((id, host, prev)) = self.shield_pending.take() else { return };
+        if !ok {
+            if let Some(dir) = crate::blocker::home() { crate::shield::configure(dir, &prev); }
+            store::save(&self.dir, crate::shield::FILE, &prev);
+            crate::shield::install(prev);
+            for tab in &self.tabs {
+                if let Some(v) = &tab.view { v.shield_script(); }
+            }
+            self.modals.push(Modal::Msg(tr("Gagal mengubah pelindung situs").into()));
+            return;
+        }
+        // Do not reload other tabs: the user may have unsaved work in them.
+        if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
+            if crate::shield::host(&v.source()) == Some(&host) { v.reload(); }
+        }
+    }
+
     fn handle(&mut self, ev: Ev) {
         let mut paint = true;
+        // Only the drawn controls change on an animation frame.
+        let layout = !matches!(ev, Ev::Anim);
         match ev {
             Ev::EnvReady(Ok(env)) => {
                 self.env_creating = false;
@@ -1798,13 +1971,27 @@ impl App {
                     }
                 }
             }
+            Ev::HeapCleaned(id, started) => {
+                // Ignore stale callbacks after navigation, input or a tab switch.
+                let t = &mut self.tabs[self.active];
+                if t.id == id && crate::shell::idle_ms() >= 700 {
+                    t.after_collection(&self.set, started, Instant::now());
+                }
+                paint = false;
+            }
             Ev::Loading(id) => {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].loading = true;
+                    self.tabs[i].eco_since = None;
                     self.tabs[i].err = None;
                     self.tabs[i].pip = false;
                     self.tabs[i].readable = false;
                     self.tabs[i].forget_media();
+                }
+            }
+            Ev::ShieldFirst(id) => {
+                if let Some(t) = self.index(id).map(|i| &self.tabs[i]) {
+                    if let Some(v) = &t.view { v.first(id, &t.url); }
                 }
             }
             Ev::First(id) => {
@@ -1862,6 +2049,23 @@ impl App {
                         self.fav_bytes.insert(host, bytes);
                     }
                     self.tabs[i].icon = img;
+                }
+            }
+            Ev::SiteMode(id, host, mode) => self.set_site_mode(id, host, mode),
+            Ev::ShieldReady(ok) => self.shield_ready(ok),
+            Ev::ListenReady(id, ok) => {
+                if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_mut()) {
+                    if v.listen == engine::Listen::Installing {
+                        v.listen = if ok { engine::Listen::Off } else { engine::Listen::Fresh };
+                        if ok { v.toggle_listen(id); }
+                    }
+                }
+            }
+            Ev::ListenStatus(id, status) => {
+                if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_mut()) {
+                    if !matches!(v.listen, engine::Listen::Fresh | engine::Listen::Installing) {
+                        v.listen = status;
+                    }
                 }
             }
             Ev::Audio(id, on) => {
@@ -2015,6 +2219,14 @@ impl App {
                     v.dress_tools();
                 }
             }
+            Ev::ApplyElements(id) => {
+                if let Some(i) = self.index(id) {
+                    self.apply_elements(i);
+                }
+                return;
+            }
+            Ev::PickElement(id, o, at) => self.pick_element(id, o, at),
+            Ev::EditElements(id, o, action) => self.edit_elements(id, o, action),
             Ev::PageMore(m) => self.modals.push(Modal::PageMenu(0, m)),
             Ev::PagePick(ask, pick) => {
                 // Paste and the like go to the box that had the focus before the menu took it.
@@ -2243,7 +2455,13 @@ impl App {
             }
             Ev::MouseDown(x, y, b) => self.mouse_down(x, y, b),
             Ev::MouseUp(x, y) => self.mouse_up(x, y),
-            Ev::MouseMove(x, y, left) => paint = self.mouse_move(x, y, left),
+            Ev::MouseMove(x, y, left) => {
+                paint = self.mouse_move(x, y, left);
+                // Plain hover only updates hit testing and animation, never the child layout.
+                if !left && !paint {
+                    return;
+                }
+            }
             Ev::MouseLeave => {
                 self.side_hover(false);
                 paint = self.hover.take().is_some();
@@ -2624,6 +2842,7 @@ impl App {
                 }
             }
             Ev::Douse => {
+                self.recent = RecentTab::default();
                 let mut n = 0;
                 for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
                     if let Some(v) = &mut t.view {
@@ -2673,7 +2892,9 @@ impl App {
                 paint = false;
             }
         }
-        self.sync();
+        if layout {
+            self.sync();
+        }
         self.drive();
         if paint {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
@@ -2757,8 +2978,13 @@ impl App {
                 let fresh = self.blocker.take().and_then(|b| b.join().ok()).flatten() == Some(true);
                 let t = &mut self.tabs[i];
                 if let Some(v) = &t.view {
-                    v.use_blocker(fresh);
-                    v.first(id, &url);
+                    // A main-frame exception must be active before the first navigation.
+                    if let Some(dir) = crate::blocker::home().filter(|_| fresh && normal && !self.private && self.set.adblock) {
+                        v.refresh_shield(dir, Some(id));
+                    } else {
+                        v.use_blocker(fresh);
+                        v.first(id, &url);
+                    }
                 }
                 if i == self.active && t.page == Page::Web && unsafe { GetFocus() } != self.edit {
                     self.focus_content();
@@ -2855,7 +3081,7 @@ impl App {
                 match &t.view {
                     Some(_) if t.media_wait > 0 => {}
                     Some(_) if t.page == Page::Web && crate::media::refused(&t.url) => {
-                        self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi Madify tidak menyediakannya di sini.").into()));
+                        self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi HYUN tidak menyediakannya di sini.").into()));
                     }
                     Some(v) if t.page == Page::Web && t.url.starts_with("http") => {
                         t.media_wait = 1;
@@ -2986,7 +3212,16 @@ impl App {
         let over = self.set.mem_limit > 0 && total > self.set.mem_limit;
         let sleep_secs = if over { self.set.sleep_secs.min(5) } else { self.set.sleep_secs };
         let (sleep, drop_after) = (Duration::from_secs(sleep_secs), Duration::from_secs(self.set.discard_min * 60));
-        let quiet = crate::shell::idle_ms() >= 700;
+        let idle_ms = crate::shell::idle_ms();
+        let quiet = idle_ms >= 700;
+        if over && idle_ms >= 5000 && !self.minimized {
+            let t = &mut self.tabs[self.active];
+            let now = Instant::now();
+            if t.needs_reclaim(&self.set, now) {
+                t.tidied = Some(now);
+                t.eco_since = Some(now);
+            }
+        }
         for t in self.tabs.iter_mut().filter(|t| t.tidy > 0 && !t.loading) {
             // Waits until the user is idle for a moment, because the cleanup briefly pauses the page's scripts.
             if t.tidy > 1 || !quiet {
@@ -2995,12 +3230,25 @@ impl App {
             }
             t.tidy = 0;
             if let Some(v) = t.view.as_ref().filter(|v| !v.suspended) {
-                v.tidy();
-                t.tidied = Some(Instant::now());
+                let now = Instant::now();
+                t.tidied = Some(now);
+                let eco = t.shown && t.eco_allowed(&self.set);
+                if eco && t.media_active() {
+                    t.eco_since = Some(now);
+                } else {
+                    // Collect first, otherwise touching heap pages can undo the trim.
+                    t.eco_since = None;
+                    v.tidy(eco.then_some((t.id, now)));
+                }
             }
         }
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            if t.shown || t.pinned || t.audio || t.pip || t.downloads > 0 || t.loading || store::on_site(&self.set.awake, &t.url) {
+            // sync() timestamps visibility changes. Keep that timestamp while shown:
+            // overwriting it here would immediately cancel the new foreground budget.
+            if t.shown {
+                continue;
+            }
+            if !t.idle_candidate(&self.set.awake) {
                 t.seen = Instant::now();
                 continue;
             }
@@ -3157,16 +3405,42 @@ impl App {
         }
         let web = self.web_rect();
         let (active, min, intro) = (self.active, self.minimized, self.intro.is_some());
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            let on = i == active && t.page == Page::Web && !min && !intro && t.err.is_none();
-            let Some(v) = &mut t.view else { continue };
-            if on && (resized || !t.shown) {
-                v.bounds(web);
+        let pressure = self.set.mem_limit > 0 && self.mem_total() > self.set.mem_limit;
+        let now = Instant::now();
+        let recent = self.recent.keep(now, min || pressure);
+        // Submit the next frame before spending time on background controllers.
+        let current = &mut self.tabs[active];
+        let visible = current.page == Page::Web && !min && !intro && current.err.is_none();
+        if visible {
+            let low = current.shown && current.eco_active(&self.set, now);
+            if let Some(v) = &mut current.view {
+                if resized || !current.shown {
+                    v.bounds(web);
+                }
+                if !current.shown {
+                    v.show(true);
+                    current.shown = true;
+                    current.seen = now;
+                }
+                v.set_low_memory(low);
             }
-            if on != t.shown {
-                v.show(on);
-                t.shown = on;
-                t.seen = Instant::now();
+        }
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i == active && visible {
+                continue;
+            }
+            let Some(v) = &mut t.view else { continue };
+            if t.shown {
+                v.show(false);
+                t.shown = false;
+                t.seen = now;
+            }
+            if v.suspended {
+                continue;
+            }
+            let low = Some(t.id) != recent && t.idle_candidate(&self.set.awake);
+            if let Some(v) = &mut t.view {
+                v.set_low_memory(low);
             }
         }
         let o = self.omni_rect(r.right);
@@ -3175,7 +3449,11 @@ impl App {
         let w = (o.right - o.left - reserve - self.offer_w).max(0);
         let x = side_x(o.left + self.s(34), w, r.right);
         unsafe {
-            let _ = SetWindowPos(self.edit, None, x, o.top + (o.bottom - o.top - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let y = o.top + (o.bottom - o.top - h) / 2;
+            let bounds = (x, y, w, h);
+            if self.edit_bounds != Some(bounds) && SetWindowPos(self.edit, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+                self.edit_bounds = Some(bounds);
+            }
             let want = !self.bar_hidden();
             if IsWindowVisible(self.edit).as_bool() != want && !min {
                 let _ = ShowWindow(self.edit, if want { SW_SHOWNA } else { SW_HIDE });
@@ -3205,18 +3483,16 @@ impl App {
             }
         }
         let t = &self.tabs[active];
-        let now = (t.id, t.address().to_string());
-        if now != self.shown_url && !(self.typed && now.0 == self.shown_url.0) {
-            self.set_edit(&now.1);
-            self.shown_url = now;
+        if t.id != self.shown_url.0 || (!self.typed && t.address() != self.shown_url.1) {
+            self.set_edit(t.address());
+            self.shown_url = (t.id, t.address().to_owned());
         }
-        let title = format!("{} - Madify{}", self.tabs[active].label(), if self.private { " (Privat)" } else { "" });
-        unsafe {
-            let mut buf = [0u16; 512];
-            let n = GetWindowTextW(self.hwnd, &mut buf) as usize;
-            let new: Vec<u16> = title.encode_utf16().take(500).collect();
-            if buf[..n] != new[..] {
-                let _ = SetWindowTextW(self.hwnd, &HSTRING::from_wide(&new));
+        let label = t.label();
+        if self.shown_title.as_deref() != Some(label) {
+            let title = format!("{label} - HYUN{}", if self.private { " (Privat)" } else { "" });
+            let wide: Vec<u16> = title.encode_utf16().take(500).collect();
+            if unsafe { SetWindowTextW(self.hwnd, &HSTRING::from_wide(&wide)) }.is_ok() {
+                self.shown_title = Some(label.to_owned());
             }
         }
     }
@@ -3519,7 +3795,7 @@ impl App {
             (2, Some(Hit::Ext(i, ext::OPEN))) => self.modals.push(Modal::ExtOne(i)),
             (2, Some(Hit::Side | Hit::Back | Hit::Forward | Hit::Reload | Hit::Home | Hit::Star | Hit::Translate | Hit::Media | Hit::Menu | Hit::Meter | Hit::Tool(_) | Hit::Ext(0, ext::PUZZLE))) => self.modals.push(Modal::ToolMenu),
             (2, None) if (self.tool_y()..self.base_h()).contains(&y) && !self.bar_hidden() => self.modals.push(Modal::ToolMenu),
-            (2, None) if y >= self.content.top && self.cur().page == Page::Home => self.modals.push(Modal::HomeMenu),
+            (2, None | Some(Hit::Omni)) if y >= self.content.top && self.cur().page == Page::Home => self.modals.push(Modal::HomeMenu),
             _ => {}
         }
         if button == 0 {
@@ -3534,6 +3810,9 @@ impl App {
         }
         let p = self.pressed.take();
         let h = self.find(x, y);
+        if self.swap_bar_buttons(p, h) {
+            return;
+        }
         if p != h {
             return;
         }
@@ -3558,13 +3837,19 @@ impl App {
             Hit::Reload => self.command(Cmd::Reload),
             Hit::Home => self.command(Cmd::Home),
             Hit::Star => self.command(Cmd::Star),
+            Hit::Listen => {
+                let t = self.cur();
+                if let Some(v) = &mut t.view { v.toggle_listen(t.id); }
+            }
             Hit::Reader => self.command(Cmd::Reader),
             Hit::Tool(i) => match i as usize {
                 ui::LINK => self.copied = !self.cur().address().is_empty() && crate::set_clip(self.hwnd, self.cur().address()),
                 ui::HISTORY => self.toggle_page(Page::History),
                 ui::MARKS => self.toggle_page(Page::Bookmarks),
-                _ => self.toggle_page(Page::Downloads),
+                ui::LOADS => self.toggle_page(Page::Downloads),
+                _ => {}
             },
+            Hit::SiteShield => self.modals.push(Modal::ShieldMenu),
             Hit::Translate => self.modals.push(Modal::TranslateMenu),
             Hit::Media => self.command(Cmd::Media),
             Hit::Menu => self.modals.push(Modal::MainMenu),
@@ -3858,7 +4143,7 @@ fn run_modal(m: Modal) {
             }
         }
         Modal::Msg(t) => unsafe {
-            MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("Madify"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("HYUN"), MB_OK | MB_ICONINFORMATION);
         },
         Modal::Private => {
             let r = std::env::current_exe().and_then(|e| {
@@ -3889,9 +4174,186 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_budget_follows_watch_navigation_and_never_interrupts_loading() {
+        let mut tab = Tab::new(1, "https://www.youtube.com/watch?v=xyz", "", String::new(), None);
+        let now = Instant::now();
+        let set = Settings { youtube_eco: true, ..Settings::default() };
+        assert!(!tab.eco_active(&set, now));
+        tab.eco_since = Some(now);
+        assert!(!tab.eco_active(&set, now + Duration::from_secs(2)));
+        assert!(tab.eco_active(&set, now));
+        tab.loading = true;
+        assert!(!tab.eco_active(&set, now));
+        tab.loading = false;
+        tab.pip = true;
+        assert!(!tab.eco_active(&set, now));
+        tab.pip = false;
+        tab.tidy = 2;
+        assert!(!tab.eco_active(&set, now));
+        tab.tidy = 0;
+        for url in ["https://www.youtube.com/", "https://youtube.com.evil.test/watch?v=x", "https://example.com/watch", "https://youtube.com/watchlist"] {
+            tab.url = url.into();
+            assert!(!tab.eco_active(&set, now));
+        }
+        tab.url = "https://m.youtube.com/watch?v=abc".into();
+        assert!(tab.eco_active(&set, now));
+        assert!(!Settings::default().youtube_eco);
+    }
+
+    #[test]
+    fn all_sites_eco_is_scoped_and_cancels_on_reactivation() {
+        let mut tab = Tab::new(1, "http://localhost:5000/", "", String::new(), None);
+        let mut set = Settings { web_eco: true, ..Settings::default() };
+        let now = Instant::now();
+        tab.eco_since = Some(now);
+        assert!(!tab.eco_active(&Settings::default(), now));
+        assert!(tab.eco_active(&set, now));
+        tab.url = "https://news.example.org/".into();
+        assert!(tab.eco_active(&set, now));
+        tab.downloads = 1;
+        assert!(!tab.eco_active(&set, now));
+        tab.downloads = 0;
+        tab.translating = true;
+        assert!(!tab.eco_active(&set, now));
+        tab.translating = false;
+        set.awake.push("example.org".into());
+        assert!(!tab.eco_active(&set, now));
+        set.awake.clear();
+        tab.seen = now + Duration::from_millis(100);
+        assert!(!tab.eco_active(&set, tab.seen));
+        for url in ["file:///a", "about:blank", "chrome-extension://id/", "madify://home"] {
+            tab.url = url.into();
+            assert!(!tab.eco_allowed(&set));
+        }
+    }
+
+    #[test]
+    fn heap_callback_is_scoped_to_the_same_visible_document() {
+        let mut t = Tab::new(1, "https://example.org/", "", String::new(), None);
+        let set = Settings { web_eco: true, ..Settings::default() };
+        let start = Instant::now();
+        let done = start + Duration::from_millis(50);
+        t.tidied = Some(start);
+        t.after_collection(&set, start, done);
+        assert!(t.eco_since.is_none());
+        t.shown = true;
+        t.after_collection(&set, done, done);
+        assert!(t.eco_since.is_none());
+        t.after_collection(&set, start, start + Duration::from_secs(3));
+        assert!(t.eco_since.is_none());
+        t.after_collection(&set, start, done);
+        assert!(t.eco_active(&set, done));
+        t.eco_since = None;
+        t.seen = done;
+        t.after_collection(&set, start, done);
+        assert!(t.eco_since.is_none());
+        assert!(t.needs_reclaim(&set, done + Duration::from_secs(91)));
+    }
+
+    #[test]
+    fn session_comparison_detects_content_and_tab_metadata_changes() {
+        let mut t = Tab::new(1, "https://example.org/", "Title", String::new(), None);
+        let saved = store::SavedTab { url: t.url.clone(), title: t.title.clone(), pinned: false, group: 0 };
+        assert!(t.matches_saved(&saved));
+        t.pinned = true;
+        assert!(!t.matches_saved(&saved));
+        t.pinned = false;
+        t.group = 1;
+        assert!(!t.matches_saved(&saved));
+        t.group = 0;
+        t.title.push('!');
+        assert!(!t.matches_saved(&saved));
+        t.title.pop();
+        t.url.push('a');
+        assert!(!t.matches_saved(&saved));
+        let home = Tab::new(2, "madify://home", "", String::new(), None);
+        assert_eq!(home.session_url(), "madify://home");
+    }
+
+    #[test]
+    fn idle_collection_skips_playback_even_when_youtube_is_muted() {
+        let mut t = Tab::new(1, "https://example.org/", "", String::new(), None);
+        assert!(!t.media_active());
+        t.audio = true;
+        assert!(t.media_active());
+        t.audio = false;
+        t.url = "https://www.youtube.com/watch?v=xyz".into();
+        assert!(t.media_active());
+        t.url = "https://www.youtube.com/".into();
+        assert!(!t.media_active());
+    }
+
+    #[test]
+    fn pressure_cleanup_respects_cooldown_and_media() {
+        let mut t = Tab::new(1, "https://example.org/", "", String::new(), None);
+        let set = Settings { web_eco: true, ..Settings::default() };
+        let now = Instant::now();
+        t.tidied = Some(now);
+        t.shown = true;
+        let due = now + Duration::from_secs(90);
+        assert!(!t.needs_reclaim(&set, now));
+        assert!(t.needs_reclaim(&set, due));
+        t.audio = true;
+        assert!(!t.needs_reclaim(&set, due));
+        t.audio = false;
+        t.pip = true;
+        assert!(!t.needs_reclaim(&set, due));
+        t.pip = false;
+        t.tidied = Some(due);
+        assert!(!t.needs_reclaim(&set, due));
+    }
+
+    #[test]
+    fn only_the_last_tab_stays_warm_until_the_deadline() {
+        let mut recent = RecentTab::default();
+        let now = Instant::now();
+        assert_eq!(recent.keep(now, false), None);
+        recent.remember(7, now);
+        recent.remember(11, now + Duration::from_secs(1));
+        assert_eq!(recent.keep(now + RecentTab::GRACE, false), Some(11));
+        assert_eq!(recent.keep(now + RecentTab::GRACE + Duration::from_secs(1), false), None);
+    }
+
+    #[test]
+    fn pressure_cancels_the_grace_period() {
+        let mut recent = RecentTab::default();
+        let now = Instant::now();
+        recent.remember(2, now);
+        assert_eq!(recent.keep(now, true), None);
+        assert_eq!(recent.keep(now, false), None);
+    }
+
+    #[test]
+    fn only_idle_background_tabs_reduce_memory() {
+        let mut tab = Tab::new(1, "https://news.example.com/", "", String::new(), None);
+        assert!(tab.idle_candidate(&[]));
+        assert!(!tab.idle_candidate(&["example.com".into()]));
+        assert!(tab.idle_candidate(&["other.com".into()]));
+        for field in [
+            |t: &mut Tab| t.shown = true,
+            |t: &mut Tab| t.pinned = true,
+            |t: &mut Tab| t.audio = true,
+            |t: &mut Tab| t.pip = true,
+            |t: &mut Tab| t.loading = true,
+            |t: &mut Tab| t.downloads = 1,
+        ] {
+            field(&mut tab);
+            assert!(!tab.idle_candidate(&[]));
+            tab = Tab::new(1, "https://news.example.com/", "", String::new(), None);
+        }
+    }
+
+    #[test]
     fn halaman_internal() {
         assert!(Page::from_url("madify://HISTORY/") == Page::History);
         assert!(Page::from_url("madify://pengaturan") == Page::Settings);
+        for (page, saved, _, visible) in Page::INTERNAL {
+            assert_eq!(store::resolve(visible, ""), saved);
+            let tab = Tab::new(1, saved, "", String::new(), None);
+            assert!(tab.page == page);
+            if page != Page::Home { assert_eq!(tab.address(), visible); }
+            assert_eq!(tab.session_url(), saved);
+        }
         assert!(Page::from_url("madify://ngawur") == Page::Home);
         assert_eq!(cr(0x112233).0, 0x332211);
     }

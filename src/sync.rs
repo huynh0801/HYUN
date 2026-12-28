@@ -174,6 +174,8 @@ impl App {
             set.welcomed |= self.set.welcomed;
             // Choices that belong to each device and do not follow the others.
             (set.drive_sync, set.ram_cache) = (self.set.drive_sync, self.set.ram_cache);
+            set.youtube_eco = self.set.youtube_eco;
+            set.web_eco = self.set.web_eco;
             set.downloads = self.set.downloads.clone();
             (set.no_gpu, set.scale) = (self.set.no_gpu, self.set.scale);
             self.use_settings(set);

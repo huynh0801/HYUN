@@ -13,6 +13,40 @@ pub const ENGINES: [(&str, &str); 5] = [
     ("Ecosia", "https://www.ecosia.org/search?q="),
 ];
 
+/// Layout indices are bounded when read, even for profiles imported from another version.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BarStyle {
+    pub color: Option<u32>,
+    pub transparency: u8,
+    pub corners: u8,
+    pub width: u8,
+    pub height: u8,
+    #[serde(deserialize_with = "read_tool_order")]
+    pub order: [u8; 7],
+}
+
+// The first three slots are before the address box, the rest after it.
+// Back, the extension host, memory meter and menu keep their own positions.
+pub const TOOL_ORDER: [u8; 7] = [0, 1, 2, 10, 7, 8, 9];
+
+fn read_tool_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 7], D::Error> {
+    let order = <[u8; 7]>::deserialize(d)?;
+    Ok(if TOOL_ORDER.iter().all(|i| order.contains(i)) { order } else { TOOL_ORDER })
+}
+
+impl Default for BarStyle {
+    fn default() -> Self {
+        Self { color: None, transparency: 0, corners: 2, width: 1, height: 1, order: TOOL_ORDER }
+    }
+}
+
+impl BarStyle {
+    pub fn height_delta(self) -> i32 {
+        [-4, 0, 5, 10][self.height.min(3) as usize]
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -54,7 +88,8 @@ pub struct Settings {
     pub compact: bool,
     /// Visible toolbar buttons, one bit per button (in the order of `ui::TOOLS`).
     pub tools: u32,
-    /// Visible parts of the start page, one bit per part (in the order of `ui::HOMES`).
+    pub bar_style: BarStyle,
+    /// Start page layout bits in the order of `ui::HOMES`. The search bit means hidden.
     pub home: u32,
     /// Sites whose tabs are never put to sleep, including their subdomains.
     pub awake: Vec<String>,
@@ -66,6 +101,10 @@ pub struct Settings {
     pub tr_quick: bool,
     /// The web cache is not written to disk, which reduces writes to the SSD.
     pub ram_cache: bool,
+    /// Lower the WebView memory target on YouTube watch pages after initial loading.
+    pub youtube_eco: bool,
+    /// Request a brief lower WebView memory target for any idle HTTP(S) page.
+    pub web_eco: bool,
     /// Copy bookmarks, history, and settings to the user's Google Drive. Off unless turned on.
     pub drive_sync: bool,
     /// The bookmarks bar shows only logos, without names. Folders keep their names.
@@ -130,12 +169,15 @@ impl Default for Settings {
             side_shut: false,
             compact: false,
             tools: TOOLS_DEFAULT,
+            bar_style: BarStyle::default(),
             home: HOME_DEFAULT,
             awake: Vec::new(),
             side_slim: false,
             tr_lang: String::new(),
             tr_quick: false,
             ram_cache: false,
+            youtube_eco: false,
+            web_eco: false,
             drive_sync: false,
             mark_icons: false,
             no_autoplay: false,
@@ -197,7 +239,7 @@ pub struct SavedTab {
 }
 
 /// Tab group: color (1..=6), name, and whether it is collapsed.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Group {
     pub color: u8,
     pub name: String,
@@ -365,6 +407,9 @@ pub fn one_line(t: &str) -> String {
 pub fn resolve(input: &str, base: &str) -> String {
     let text = input.trim();
     let lower = text.to_ascii_lowercase();
+    if let Some(page) = lower.strip_prefix("hyun://") {
+        return format!("madify://{page}");
+    }
     if ["http://", "https://", "file:///", "madify://", "view-source:", "chrome-extension://"].iter().any(|p| lower.starts_with(p))
         || lower == "about:blank"
     {
@@ -523,6 +568,10 @@ pub const BLOCKED: &[&str] = &[
     "admaven.com", "mgid.net", "revcontent.net",
 ];
 
+/// Ad providers used by embedded players. Match the request host, never an
+/// adTag parameter on the player URL or the host serving the content.
+pub const FRAME_AD_HOSTS: &[&str] = &["vast.streamux.top", "ads.ads-bu.com"];
+
 /// The file of a saved site logo (favicon), so that bookmarks keep their logo after reopening.
 pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
     let folder = dir.join("ikon");
@@ -550,7 +599,7 @@ pub fn is_ad_script(url: &str, page: &str) -> bool {
 
 pub fn is_blocked(url: &str) -> bool {
     let host = host_of(url).to_ascii_lowercase();
-    BLOCKED.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+    BLOCKED.iter().chain(FRAME_AD_HOSTS).any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 
 /// One row in the bookmark list. The number is the bookmark's index; for a folder, that of its first bookmark.
@@ -816,6 +865,16 @@ mod tests {
         for q in ["yout h", "youth", "y", "", "youtube.com", "youtube.com/", "tube", "é1"] {
             assert_eq!(got(q), None, "{q}");
         }
+    }
+
+    #[test]
+    fn embedded_ads_keep_the_player_and_content() {
+        assert!(is_blocked("https://vast.streamux.top/test.page"));
+        assert!(is_blocked("https://ads.ads-bu.com/common.js"));
+        assert!(!is_blocked("https://player.example/play?adTag=https%3A%2F%2Fvast.streamux.top%2Ftest.page"));
+        assert!(!is_blocked("https://media.streamux.top/main.m3u8"));
+        assert!(!is_blocked("https://notvast.streamux.top/main.mp4"));
+        assert!(!is_blocked("https://vast.streamux.top.example.org/video"));
     }
 
     #[test]

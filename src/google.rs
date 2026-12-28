@@ -146,7 +146,7 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
     };
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
-        let s = H(WinHttpOpen(w!("Madify"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        let s = H(WinHttpOpen(w!("HYUN"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000);
         let c = H(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
         let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
@@ -213,7 +213,7 @@ fn wait_code(l: &TcpListener, state: &str, stop: &AtomicBool) -> Result<String, 
         let query = text.split_whitespace().nth(1).and_then(|p| p.split_once('?')).map_or("", |p| p.1);
         // Requests without a matching state (favicon, other sites) are ignored.
         let ours = param(query, "state").as_deref() == Some(state);
-        let msg = if ours { "Madify: OK. You can close this tab. / Tab ini boleh ditutup." } else { "Madify" };
+        let msg = if ours { "HYUN: OK. You can close this tab. / Tab ini boleh ditutup." } else { "HYUN" };
         let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}", msg.len());
         if ours {
             return param(query, "code").ok_or_else(|| "ditolak".into());

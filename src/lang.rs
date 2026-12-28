@@ -117,7 +117,7 @@ mod tests {
     /// Every text passed to tr/trf in the code must be in the dictionary.
     #[test]
     fn semua_kunci_ada() {
-        for src in [include_str!("app.rs"), include_str!("ui.rs"), include_str!("dl.rs"), include_str!("intro.rs"), include_str!("media.rs"), include_str!("../setup/src/main.rs")] {
+        for src in [include_str!("app.rs"), include_str!("ui.rs"), include_str!("bar.rs"), include_str!("dl.rs"), include_str!("intro.rs"), include_str!("media.rs"), include_str!("../setup/src/main.rs")] {
             for part in src.split("tr(\"").skip(1).chain(src.split("trf(\"").skip(1)) {
                 let key = part.split('"').next().unwrap_or("").replace("\\u{", "");
                 assert!(table().contains_key(key.as_str()), "belum diterjemahkan: {key}");

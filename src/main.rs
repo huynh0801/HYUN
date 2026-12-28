@@ -3,6 +3,7 @@
 //! WebView2 only starts when a site is opened.
 mod app;
 mod blocker;
+mod shield;
 mod crx;
 mod engine;
 mod gfx;
@@ -80,13 +81,13 @@ fn main() {
             }
         }
         if let Err(e) = run(dir, private, url, &tag) {
-            fatal(&format!("Madify gagal dibuka.\n\n{e}"));
+            fatal(&format!("HYUN gagal dibuka.\n\n{e}"));
         }
     }
 }
 
 fn fatal(t: &str) {
-    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("Madify"), MB_OK | MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("HYUN"), MB_OK | MB_ICONERROR) };
 }
 
 /// Hand the address over to the window that is already open.
@@ -172,7 +173,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
 
     let dpi = GetDpiForSystem() as i32;
     let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0), CLASS, w!("Madify"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        WINDOW_EX_STYLE(0), CLASS, w!("HYUN"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
     )?;
     MAIN.set(hwnd);

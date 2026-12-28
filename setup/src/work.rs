@@ -24,7 +24,7 @@ fn app() -> &'static [u8] {
 }
 
 /// The application is open, so its files cannot be replaced.
-pub const BUSY: &str = "Tutup Madify dulu, lalu coba lagi";
+pub const BUSY: &str = "Tutup HYUN dulu, lalu coba lagi";
 
 fn env(name: &str) -> PathBuf {
     std::env::var_os(name).unwrap_or_default().into()
@@ -44,7 +44,7 @@ fn links() -> [PathBuf; 2] {
             PathBuf::from(s)
         })
         .unwrap_or_default();
-    [desk.join("Madify.lnk"), env("APPDATA").join("Microsoft\\Windows\\Start Menu\\Programs\\Madify.lnk")]
+    [desk.join("HYUN.lnk"), env("APPDATA").join("Microsoft\\Windows\\Start Menu\\Programs\\HYUN.lnk")]
 }
 
 /// WebView2 Runtime is installed for all users or for this user.
@@ -85,7 +85,7 @@ fn link(at: &Path, exe: &Path) -> Win<()> {
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         l.SetPath(&HSTRING::from(exe))?;
         l.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap_or(exe)))?;
-        l.SetDescription(w!("Madify Browser"))?;
+        l.SetDescription(w!("HYUN Browser"))?;
         l.cast::<IPersistFile>()?.Save(&HSTRING::from(at), true)
     }
 }
@@ -135,6 +135,8 @@ pub fn install(desktop: bool, start: bool, lang: usize, step: impl Fn(f32)) -> R
     }
     step(0.2);
     put(&exe)?;
+    std::fs::write(dir.join("HYUN-LICENSE.txt"), include_bytes!("../../LICENSE")).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("HYUN-THIRD-PARTY.md"), include_bytes!("../../THIRD-PARTY.md")).map_err(|e| e.to_string())?;
     step(0.6);
     let un = dir.join("Uninstall.exe");
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -150,9 +152,9 @@ pub fn install(desktop: bool, start: bool, lang: usize, step: impl Fn(f32)) -> R
     }
     step(0.9);
     let q = |p: &Path| format!("\"{}\"", p.display());
-    set(w!("DisplayName"), "Madify");
+    set(w!("DisplayName"), "HYUN");
     set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
-    set(w!("Publisher"), "Madify");
+    set(w!("Publisher"), "HYUN");
     set(w!("DisplayIcon"), &q(&exe));
     set(w!("InstallLocation"), &dir.display().to_string());
     set(w!("UninstallString"), &format!("{} --uninstall", q(&un)));
@@ -200,6 +202,8 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
         _ => Ok(()),
     };
     gone(&exe)?;
+    gone(&dir.join("HYUN-LICENSE.txt"))?;
+    gone(&dir.join("HYUN-THIRD-PARTY.md"))?;
     step(0.3);
     let un = dir.join("Uninstall.exe");
     if std::env::current_exe().is_ok_and(|me| me == un) {

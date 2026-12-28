@@ -12,9 +12,9 @@ pub const ID: &str = "kmdkaccepiamihbeachklbeneiiehebj";
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
 /// Unpack the package next to the other data. `true`: its content is new, so the engine has to load it again.
-pub fn prepare(dir: &Path) -> Option<bool> {
+pub fn prepare(dir: &Path, sites: &crate::shield::Sites, private: bool) -> Option<bool> {
     let (home, new) = (dir.join("pemblokir"), dir.join("pemblokir.baru"));
-    let stamp = format!("{:08x}", PACK.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193)));
+    let stamp = format!("site1-{:08x}", PACK.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193)));
     let fresh = std::fs::read_to_string(home.join("cap")).ok().as_deref() != Some(&stamp);
     if fresh {
         let _ = std::fs::remove_dir_all(&new);
@@ -27,23 +27,36 @@ pub fn prepare(dir: &Path) -> Option<bool> {
         if !run.success() {
             return None;
         }
+        std::fs::copy(new.join("manifest.json"), new.join("base-manifest.json")).ok()?;
+        crate::shield::configure(&new, sites)?;
         std::fs::write(new.join("cap"), &stamp).ok()?;
         if home.exists() {
             std::fs::remove_dir_all(&home).ok()?;
         }
         std::fs::rename(&new, &home).ok()?;
     }
+    let changed = !fresh && !private && crate::shield::configure(&home, sites)?;
     let _ = HOME.set(home);
-    Some(fresh)
+    Some(fresh || changed)
 }
 
 pub fn home() -> Option<&'static PathBuf> {
     HOME.get()
 }
 
-fn text(name: &str) -> String {
-    HOME.get().and_then(|h| std::fs::read_to_string(h.join(name)).ok()).unwrap_or_default()
+// The embedded lists are fixed for the lifetime of the process. Do not cache a
+// missing file: preparation may not have finished yet.
+fn rules(cache: &'static OnceLock<String>, name: &str) -> &'static str {
+    if let Some(s) = cache.get() {
+        return s;
+    }
+    let Some(text) = HOME.get().and_then(|h| std::fs::read_to_string(h.join(name)).ok()) else { return "" };
+    cache.get_or_init(|| text)
 }
+
+static HOSTS: OnceLock<String> = OnceLock::new();
+static POPUPS: OnceLock<String> = OnceLock::new();
+static SITES: OnceLock<String> = OnceLock::new();
 
 /// The host itself and the domains above it: `a.b.com`, `b.com`.
 fn parents(host: &str) -> impl Iterator<Item = &str> {
@@ -79,21 +92,35 @@ fn listed(list: &str, host: &str) -> bool {
 
 /// For private windows, where the engine runs no extensions: a request from `page` to an ad host of another site.
 pub fn is_ad_request(url: &str, page: &str) -> bool {
-    static HOSTS: OnceLock<String> = OnceLock::new();
     let (to, from) = (host_of(url).to_ascii_lowercase(), host_of(page));
-    base(&to) != base(from) && listed(HOSTS.get_or_init(|| text("hosts.txt")), &to)
+    base(&to) != base(from) && listed(rules(&HOSTS, "hosts.txt"), &to)
+}
+
+// Match destination labels only. Query strings and ordinary mentions are irrelevant.
+pub fn bet_popup(url: &str, page: &str) -> bool {
+    let to = host_of(url).to_ascii_lowercase();
+    let from = host_of(page).to_ascii_lowercase();
+    if from.is_empty() || base(&to) == base(&from) { return false; }
+    to.split('.').any(|label| {
+        ["fabet","lucky88","vj88","vu88","fun88","kubet","fb88","jun88","shbet","789bet","8xbet","okvip","1xbet"]
+            .iter().any(|brand| label.strip_prefix(brand).is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())))
+    })
 }
 
 /// `url`, opened from `page`, is an ad. `asked`: it follows a click, so only pop-up hosts count.
 pub fn is_ad_page(url: &str, page: &str, asked: bool) -> bool {
     let (to, from) = (host_of(url).to_ascii_lowercase(), host_of(page));
-    !to.is_empty() && !from.is_empty() && base(&to) != base(from) && listed(&text(if asked { "popups.txt" } else { "hosts.txt" }), &to)
+    if to.is_empty() || from.is_empty() || base(&to) == base(from) {
+        return false;
+    }
+    let list = if asked { rules(&POPUPS, "popups.txt") } else { rules(&HOSTS, "hosts.txt") };
+    listed(list, &to)
 }
 
 /// How many of these hosts, asked for by `page`, are ad hosts.
 pub fn count_ads(hosts: &[&str], page: &str) -> u64 {
-    let (list, from) = (text("hosts.txt"), base(host_of(page)));
-    hosts.iter().filter(|h| base(h) != from && listed(&list, h)).count() as u64
+    let (list, from) = (rules(&HOSTS, "hosts.txt"), base(host_of(page)));
+    hosts.iter().filter(|h| base(h) != from && listed(list, h)).count() as u64
 }
 
 /// Script that hides the ads of one site, for its pages only.
@@ -102,7 +129,7 @@ pub fn hide_script(url: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    css_script(&text("sites.txt"), &host)
+    css_script(rules(&SITES, "sites.txt"), &host)
 }
 
 fn css_script(list: &str, host: &str) -> Option<String> {
@@ -140,6 +167,15 @@ mod tests {
     }
 
     #[test]
+    fn betting_popups_are_cross_site_and_label_scoped() {
+        let site = "https://blog.example/";
+        assert!(bet_popup("https://go.fabet88.example/p", site));
+        assert!(!bet_popup("https://normal.example/?ad=jun88", site));
+        assert!(!bet_popup("https://notfabet.example", site));
+        assert!(!bet_popup("https://go.fabet.example/", "https://fabet.example/"));
+    }
+
+    #[test]
     fn site_rules() {
         let list = "a.com\t.x§#y\t\nb.a.com\t\t.x\n";
         let s = css_script(list, "b.a.com").unwrap();
@@ -150,11 +186,23 @@ mod tests {
     #[test]
     fn package_unpacks() {
         let dir = std::env::temp_dir().join(format!("madify-blocker-{}", std::process::id()));
-        assert_eq!(prepare(&dir), Some(true));
-        assert_eq!(prepare(&dir), Some(false));
+        let empty = crate::shield::Sites::new();
+        assert_eq!(prepare(&dir, &empty, false), Some(true));
+        assert_eq!(prepare(&dir, &empty, false), Some(false));
+        let sites = crate::shield::Sites::from([("reader.test".into(), crate::shield::Mode::Popups)]);
+        assert_eq!(prepare(&dir, &sites, false), Some(true));
+        assert_eq!(prepare(&dir, &sites, false), Some(false));
+        let manifest = dir.join("pemblokir/manifest.json");
+        assert!(std::fs::read_to_string(&manifest).unwrap().contains("*://reader.test/*"));
+        assert_eq!(prepare(&dir, &empty, false), Some(true));
+        assert!(!std::fs::read_to_string(&manifest).unwrap().contains("reader.test"));
         assert!(is_ad_page("https://x.doubleclick.net/a", "https://news.com/", false));
         assert!(!is_ad_page("https://news.com/", "https://www.news.com/", false));
         assert!(!is_ad_page("https://github.com/", "https://news.com/", false));
+        assert_eq!(count_ads(&["x.doubleclick.net", "news.com"], "https://news.com"), 1);
+        assert!(!rules(&SITES, "sites.txt").is_empty());
+        assert!(!rules(&POPUPS, "popups.txt").is_empty());
+        assert!(is_ad_request("https://x.doubleclick.net/a", "https://news.com/"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

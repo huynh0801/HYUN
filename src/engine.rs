@@ -117,7 +117,7 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya bermasalah, jadi Madify tidak membukanya")),
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya bermasalah, jadi HYUN tidak membukanya")),
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
         | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
@@ -470,7 +470,7 @@ fn run_in(web: &ICoreWebView2, session: &str, ctx: i64, id: i64, method: &str, a
     devtools(web, session, method, args, move |r| {
         let e = r.map(|mut r| r["exceptionDetails"].take()).unwrap_or_default();
         if let Some(e) = e["exception"]["description"].as_str().or(e["text"].as_str()) {
-            let js = format!("console.error('Madify:',{})", serde_json::json!(e));
+            let js = format!("console.error('HYUN:',{})", serde_json::json!(e));
             devtools(&w, &s, "Runtime.evaluate", serde_json::json!({ "expression": js, "contextId": ctx }), |_| ());
         }
     });
@@ -484,10 +484,73 @@ fn script_done(web: &ICoreWebView2, session: &str, ctx: i64, id: i64, bad: Optio
 
 type Shared = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
 
+const LISTEN_JS: &str = include_str!("../assets/youtube-listen.js");
+
+pub fn youtube_watch(url: &str) -> bool {
+    let Some((host, rest)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    matches!(host, "www.youtube.com" | "youtube.com" | "m.youtube.com")
+        && rest.split(['?', '#']).next() == Some("watch")
+}
+
+pub fn listen_available(url: &str) -> bool {
+    youtube_watch(url) && url.split('#').next().and_then(|u| u.split_once('?'))
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair.strip_prefix("v=").is_some_and(|v| !v.is_empty())))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listen {
+    Fresh, Installing, Off, Checking, Audio, Video(u16), Failed,
+}
+
+impl Listen {
+    fn parse(msg: &str) -> Option<Self> {
+        let json: serde_json::Value = serde_json::from_str(msg).ok()?;
+        let value = json.get("__hyunListen")?;
+        Some(match value.as_str() {
+            Some("off") => Self::Off,
+            Some("checking") => Self::Checking,
+            Some("audio") => Self::Audio,
+            Some("video") => Self::Video(0),
+            Some("failed") => Self::Failed,
+            _ => Self::Video(u16::try_from(value.as_u64()?).ok()?),
+        })
+    }
+
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::Checking | Self::Audio | Self::Video(_))
+    }
+}
+
+#[test]
+fn listen_only_on_watch_pages() {
+    assert!(listen_available("https://www.youtube.com/watch?list=a&v=test"));
+    assert!(listen_available("https://m.youtube.com/watch?v=test"));
+    for url in ["https://youtube.com/watch#?v=test", "https://youtube.com/watch?v=",
+        "https://youtube.com.example.org/watch?v=x", "http://youtube.com/watch?v=x",
+        "https://www.youtube.com/shorts/test"] {
+        assert!(!listen_available(url));
+    }
+}
+
+#[test]
+fn listen_status_is_data_only() {
+    assert_eq!(Listen::parse(r#"{"__hyunListen":144}"#), Some(Listen::Video(144)));
+    assert_eq!(Listen::parse(r#"{"__hyunListen":"audio"}"#), Some(Listen::Audio));
+    for msg in [r#"{"__hyunListen":"enable"}"#, r#"{"__hyunListen":65536}"#, "null"] {
+        assert_eq!(Listen::parse(msg), None);
+    }
+}
+
 pub struct View {
+    pub listen: Listen,
     ctl: ICoreWebView2Controller,
     web: ICoreWebView2,
     pub suspended: bool,
+    low_memory: bool,
+    // Hidden controllers retain their size. Skip redundant COM calls on tab switches.
+    bounds: Cell<Option<RECT>>,
     /// Names of the extensions whose user scripts can already run in this tab.
     armed: Shared,
     /// Notifications of the site's workers are taken over; see `hear_workers`.
@@ -498,6 +561,7 @@ pub struct View {
     quick: Slot,
     /// The same, for the script that holds back autoplay.
     still: Slot,
+    shield: Slot,
     /// Site whose pages are dark on their own, so they are not darkened again. Empty: none.
     unlit: Slot,
     /// The next navigation was asked for by Madify itself: the address box, a bookmark, a new tab.
@@ -519,6 +583,7 @@ fn tally(web: &ICoreWebView2) {
         return;
     }
     let page = read(|p| unsafe { web.Source(p) });
+    if !crate::shield::full(&page) { return; }
     let js = "performance.getEntriesByType('resource').map(e=>e.name.split('/')[2]||'').filter(h=>h&&h!==location.host).join(' ')";
     let ask = serde_json::json!({ "expression": js, "returnByValue": true });
     devtools(web, "", "Runtime.evaluate", ask, move |r| {
@@ -532,8 +597,11 @@ fn tally(web: &ICoreWebView2) {
 
 /// Leave a page alone when it is dark on its own: the engine would turn its dark gradients white.
 fn judge(web: &ICoreWebView2, unlit: &Slot) {
+    if !NIGHT.get() {
+        return;
+    }
     let host = host_of(&read(|p| unsafe { web.Source(p) })).to_string();
-    if !NIGHT.get() || host.is_empty() {
+    if host.is_empty() {
         return;
     }
     let (w, unlit) = (web.clone(), unlit.clone());
@@ -561,9 +629,32 @@ impl Drop for View {
 }
 
 impl View {
+    // Register only on demand and wait for registration before reloading this view.
+    pub fn toggle_listen(&mut self, id: u64) {
+        if self.listen == Listen::Installing || !listen_available(&self.source()) { return; }
+        if self.listen == Listen::Fresh {
+            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, token| {
+                post(Ev::ListenReady(id, !token.is_empty()));
+                Ok(())
+            }));
+            let js = HSTRING::from(format!("{LISTEN_JS}()"));
+            self.listen = Listen::Installing;
+            if unsafe { self.web.AddScriptToExecuteOnDocumentCreated(&js, &done) }.is_err() {
+                post(Ev::ListenReady(id, false));
+            }
+            return;
+        }
+        let enable = !self.listen.enabled();
+        let js = HSTRING::from(format!("{LISTEN_JS}({enable})"));
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, _| Ok(())));
+        self.listen = if unsafe { self.web.ExecuteScript(&js, &done) }.is_err() {
+            Listen::Failed
+        } else if enable { Listen::Checking } else { Listen::Off };
+    }
+
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, suspended: false, armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), unlit: Default::default(), ours: Default::default() };
+        let v = Self { ctl, web, listen: Listen::Fresh, suspended: false, low_memory: false, bounds: Cell::new(None), armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), shield: Default::default(), unlit: Default::default(), ours: Default::default() };
         v.hook(env, id)?;
         let _ = v.identity();
         if id != POP_ID && TR_CFG.with(|c| c.borrow().1) {
@@ -617,7 +708,9 @@ impl View {
                     if ADBLOCK.get() && !trusted.get() && id != POP_ID {
                         let (to, from, asked) = (read(|p| a.Uri(p)), read(|p| w.Source(p)), flag(|p| a.IsUserInitiated(p)));
                         let away = crate::blocker::base(host_of(&to)) != crate::blocker::base(host_of(&from));
-                        if shady.get() && !asked && away && from.starts_with("http") || crate::blocker::is_ad_page(&to, &from, asked) {
+                        if crate::shield::mode(&from) != crate::shield::Mode::Off &&
+                            ((!asked && ((shady.get() && away && from.starts_with("http")) || crate::blocker::bet_popup(&to, &from)))
+                            || crate::blocker::is_ad_page(&to, &from, asked)) {
                             BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                             return a.SetCancel(true);
                         }
@@ -700,8 +793,9 @@ impl View {
                 &ContentLoadingEventHandler::create(Box::new(move |w, _| {
                     clean.set(false);
                     let Some(w) = w else { return Ok(()) };
-                    if ADBLOCK.get() && id != POP_ID {
-                        if let Some(js) = crate::blocker::hide_script(&read(|p| w.Source(p))) {
+                    let url = read(|p| w.Source(p));
+                    if id != POP_ID && crate::shield::full(&url) {
+                        if let Some(js) = crate::blocker::hide_script(&url) {
                             let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                             let _ = w.ExecuteScript(&HSTRING::from(js), &done);
                         }
@@ -752,7 +846,9 @@ impl View {
                         return a.SetHandled(true); // pop-up without a click: block
                     }
                     if let (Some(w), true) = (w, ADBLOCK.get()) {
-                        if crate::blocker::is_ad_page(&read(|p| a.Uri(p)), &read(|p| w.Source(p)), true) {
+                        let (to, from) = (read(|p| a.Uri(p)), read(|p| w.Source(p)));
+                        if crate::shield::mode(&from) != crate::shield::Mode::Off &&
+                            (crate::blocker::is_ad_page(&to, &from, true) || crate::blocker::bet_popup(&to, &from)) {
                             BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                             return a.SetHandled(true);
                         }
@@ -805,6 +901,9 @@ impl View {
                 let (first, unlit) = (Cell::new(true), self.unlit.clone());
                 w2.add_DOMContentLoaded(
                     &DOMContentLoadedEventHandler::create(Box::new(move |w, _| {
+                        if id != POP_ID && ADBLOCK.get() {
+                            post(Ev::ApplyElements(id));
+                        }
                         if first.replace(false) {
                             post(Ev::Dom(id));
                         }
@@ -882,6 +981,12 @@ impl View {
                 Err(_) => web.AddWebResourceRequestedFilter(pattern, what),
             };
             watch(windows::core::w!("https://madify.invalid/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            // Include cross-origin player frames without inspecting every fetch or XHR.
+            for host in crate::store::FRAME_AD_HOSTS {
+                for pattern in [format!("*://{host}/*"), format!("*://*.{host}/*")] {
+                    watch(PCWSTR(HSTRING::from(pattern).as_ptr()), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+                }
+            }
             for p in AD_SCRIPTS {
                 watch(PCWSTR(HSTRING::from(p.replace('#', &"?".repeat(32))).as_ptr()), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT)?;
             }
@@ -905,9 +1010,10 @@ impl View {
                     let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                     a.ResourceContext(&mut ctx)?;
                     let req = a.Request()?;
+                    let url = read(|p| req.Uri(p));
                     let names = names.borrow();
                     // `assets/skrip.js` has just started in a frame and needs its functions.
-                    if !names.is_empty() && read(|p| req.Uri(p)) == READY {
+                    if !names.is_empty() && url == READY {
                         let r = env.CreateWebResourceResponse(None, 204, windows::core::w!("OK"), &HSTRING::from("Cache-Control: no-store"))?;
                         a.SetResponse(&r)?;
                         if let Some(w) = w {
@@ -921,13 +1027,14 @@ impl View {
                         }
                         return Ok(());
                     }
-                    let url = read(|p| req.Uri(p));
-                    let page = w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                    let page = std::cell::LazyCell::new(|| w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default());
                     let script = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT;
-                    if ADBLOCK.get()
-                        && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                        && (is_blocked(&url) || script && is_ad_script(&url, &page) || private && crate::blocker::is_ad_request(&url, &page))
-                    {
+                    let filter = ADBLOCK.get() && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && crate::shield::full(&page);
+                    let ad_script = filter && script && is_ad_script(&url, &page);
+                    if !filter && script && crate::shield::mode(&page) == crate::shield::Mode::Popups && is_ad_script(&url, &page) {
+                        found.set(true);
+                    }
+                    if filter && (ad_script || is_blocked(&url) || private && crate::blocker::is_ad_request(&url, &page)) {
                         let r = env.CreateWebResourceResponse(
                             None,
                             403,
@@ -935,22 +1042,22 @@ impl View {
                             &HSTRING::new(),
                         )?;
                         a.SetResponse(&r)?;
-                        if script && is_ad_script(&url, &page) {
+                        if ad_script {
                             found.set(true);
                         }
                         BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                         return Ok(());
                     }
                     let media = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA;
-                    if id != POP_ID && (media || read(|p| req.Uri(p)).contains(".m3u8")) {
+                    if id != POP_ID && (media || url.contains(".m3u8")) {
                         let heads = req.Headers()?;
                         let head = |name| read(|p| heads.GetHeader(name, p));
                         let mut from = head(windows::core::w!("Referer"));
                         if from.is_empty() {
-                            from = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                            from = (*page).clone();
                         }
                         let (origin, ua) = (head(windows::core::w!("Origin")), head(windows::core::w!("User-Agent")));
-                        if let Some(m) = crate::media::classify_request(&read(|p| req.Uri(p)), media, &from, &origin, &ua) {
+                        if let Some(m) = crate::media::classify_request(&url, media, &from, &origin, &ua) {
                             post(Ev::MediaFound(id, m));
                         }
                     }
@@ -987,7 +1094,14 @@ impl View {
                     &WebMessageReceivedEventHandler::create(Box::new(move |w, a| {
                         let Some(a) = a else { return Ok(()) };
                         let msg = read(|p| a.WebMessageAsJson(p));
-                        if msg.contains("\"__madify_add\"") {
+                        if msg.len() < 72 && msg.contains("\"__hyunListen\"") {
+                            let at = read(|p| a.Source(p));
+                            if listen_available(&at) && w.is_some_and(|w| read(|p| w.Source(p)) == at) {
+                                if let Some(state) = Listen::parse(&msg) {
+                                    post(Ev::ListenStatus(id, state));
+                                }
+                            }
+                        } else if msg.contains("\"__madify_add\"") {
                             // The id comes from the tab's address, not from the message: only store pages are
                             // listened to.
                             let at = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
@@ -1056,7 +1170,7 @@ impl View {
     fn identity(&self) -> Res<()> {
         unsafe {
             let set: ICoreWebView2Settings2 = self.web.Settings()?.cast()?;
-            set.SetIsBuiltInErrorPageEnabled(false)?; // replaced by Madify's error page
+            set.SetIsBuiltInErrorPageEnabled(false)?; // replaced by HYUN's error page
             // WebView2's built-in password manager: offer to save credentials and fill them in. Its storage is
             // encrypted by the web engine (DPAPI) in the profile; private windows still store nothing. if-let
             // keeps this safe on old WebView2 runtimes.
@@ -1077,7 +1191,7 @@ impl View {
                 serde_json::json!([
                     { "brand": "Chromium", "version": engine },
                     { "brand": "Google Chrome", "version": engine },
-                    { "brand": "Madify", "version": own },
+                    { "brand": "HYUN", "version": own },
                     { "brand": "Not_A Brand", "version": other },
                 ])
             };
@@ -1096,12 +1210,7 @@ impl View {
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(NOTE_JS), &d6)?;
             }
             // Ad cleanup for YouTube and Spotify, part of the ad blocker.
-            if ADBLOCK.get() {
-                let d2 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &d2)?;
-                let d4 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(WALL_JS), &d4)?;
-            }
+            self.shield_script();
             let meta = serde_json::json!({
                 "userAgent": ua,
                 "userAgentMetadata": {
@@ -1146,6 +1255,38 @@ impl View {
     fn quick_script(&self) {
         self.swap_script(&self.quick, TR_CFG.with(|c| c.borrow().1).then(Self::translate_js), || {});
     }
+    pub fn shield_script(&self) {
+        let js = ADBLOCK.get().then(|| {
+            let sites = crate::shield::current();
+            let policies = serde_json::json!(sites);
+            format!(r#"(()=>{{
+                const roots = location.ancestorOrigins;
+                let host = location.hostname;
+                if (roots?.length) try {{ host = new URL(roots[roots.length-1]).hostname; }} catch {{}}
+                const mode = ({policies})[host];
+                if (mode === "off") return;
+                {POPUP_GUARD};
+                if (mode === "popups") return;
+                {ADCLEAN};
+                {WALL_JS}
+            }})()"#)
+        });
+        self.swap_script(&self.shield, js, || {});
+    }
+
+    pub fn refresh_shield(&self, dir: &Path, first: Option<u64>) {
+        let notify = move |ok| post(match first { Some(id) => Ev::ShieldFirst(id), None => Ev::ShieldReady(ok) });
+        let start = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() })
+            .and_then(|p| p.cast::<ICoreWebView2Profile7>()).and_then(|p| {
+                let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                    notify(hr.is_ok() && ext.is_some());
+                    Ok(())
+                }));
+                unsafe { p.AddBrowserExtension(&HSTRING::from(dir), &done) }
+            });
+        if start.is_err() { notify(false); }
+    }
+
     /// Hold back or release autoplay, starting with the next page.
     pub fn still_script(&self) {
         self.swap_script(&self.still, STILL.get().then(|| STILL_JS.to_string()), || {});
@@ -1215,6 +1356,19 @@ impl View {
         let _ = unsafe { self.web.BrowserProcessId(&mut pid) };
         pid
     }
+    // The native menu is the only caller that requests a selector. Never accept
+    // persistence commands through WebMessageReceived from arbitrary documents.
+    pub fn run_element_script(&self, js: &str, pick: Option<(u64, String)>) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, result| {
+            if let Some((id, o)) = &pick {
+                let q = serde_json::from_str::<String>(&result).unwrap_or_default();
+                post(Ev::EditElements(*id, o.clone(), crate::app::elements::Edit::Block(q)));
+            }
+            Ok(())
+        }));
+        let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(js), &done) };
+    }
+
     pub fn source(&self) -> String {
         read(|p| unsafe { self.web.Source(p) })
     }
@@ -1235,7 +1389,9 @@ impl View {
         let _ = unsafe { self.web.Stop() };
     }
     pub fn bounds(&self, r: RECT) {
-        let _ = unsafe { self.ctl.SetBounds(r) };
+        if self.bounds.get() != Some(r) && unsafe { self.ctl.SetBounds(r) }.is_ok() {
+            self.bounds.set(Some(r));
+        }
     }
     pub fn moved(&self) {
         let _ = unsafe { self.ctl.NotifyParentWindowPositionChanged() };
@@ -1245,19 +1401,28 @@ impl View {
     }
     pub fn show(&mut self, on: bool) {
         unsafe {
+            if on {
+                self.set_low_memory(false);
+            }
             if on && self.suspended {
                 if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
                     let _ = w.Resume();
                 }
-                self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                 self.suspended = false;
             }
             let _ = self.ctl.SetIsVisible(on);
         }
     }
-    unsafe fn memory(&self, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) {
+    /// A low target keeps scripts running. Only switch when the tab changes state.
+    pub fn set_low_memory(&mut self, low: bool) {
+        if low == self.low_memory {
+            return;
+        }
+        let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
         if let Ok(w) = self.web.cast::<ICoreWebView2_19>() {
-            let _ = w.SetMemoryUsageTargetLevel(level);
+            if unsafe { w.SetMemoryUsageTargetLevel(level) }.is_ok() {
+                self.low_memory = low;
+            }
         }
     }
     /// Freeze the page's scripts and timers, then ask the engine to release memory.
@@ -1267,13 +1432,19 @@ impl View {
                 let h = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
                 self.suspended = w.TrySuspend(&h).is_ok();
             }
-            self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            self.set_low_memory(true);
         }
     }
     /// Discard script memory left over from loading the page. The web engine puts this off for quite a while; on
     /// YouTube the leftovers are about 60 MB.
-    pub fn tidy(&self) {
-        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    pub fn tidy(&self, after: Option<(u64, std::time::Instant)>) {
+        let after = Cell::new(after);
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
+            if let Some((id, started)) = after.take() {
+                post(Ev::HeapCleaned(id, started));
+            }
+            Ok(())
+        }));
         let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("HeapProfiler.collectGarbage"), windows::core::w!("{}"), &done) };
     }
     pub fn mute(&self, on: bool) {
@@ -1800,6 +1971,38 @@ mine.add(n);n.addEventListener('show',()=>ok());n.addEventListener('error',()=>{
 n.addEventListener('close',()=>mine.delete(n))})};
 P.getNotifications=async function getNotifications(f){const all=await list.apply(this,arguments);return all.concat([...mine].filter(n=>!f||!f.tag||n.tag===f.tag))}})()"#;
 
+// Keep real links, middle-click and Ctrl+click working. An ad script can
+// borrow a click on the page, so user activation alone is not sufficient.
+const POPUP_GUARD: &str = r#"(()=>{
+    const open = window.open;
+    // A navigation can inherit transient activation. Require an interaction
+    // in this document before allowing a script-created window in full mode.
+    let until = -1;
+    function interacted(e) {
+        if (e.isTrusted) until = performance.now() + 2500;
+    }
+    if (mode !== "popups") {
+        for (const type of ["pointerdown", "keydown", "click"]) addEventListener(type, interacted, true);
+    }
+    const allowDialog = () => mode !== "popups" && performance.now() <= until && navigator.userActivation?.isActive;
+    window.open = function(url, target, ...args) {
+        if (/^_(self|top|parent)$/i.test(target)) return open.call(window, url, target, ...args);
+        // In full mode permit ordinary user-initiated dialogs (e.g. sign-in).
+        if (allowDialog()) return open.call(window, url, target, ...args);
+        const e = window.event;
+        const link = e?.isTrusted && e.type === 'click' && e.target?.closest?.('a[href],area[href]');
+        if (!link) return null;
+        try { if (new URL(url, document.baseURI).href !== link.href) return null; }
+        catch { return null; }
+        return open.call(window, url, target, ...args);
+    };
+    addEventListener('click', e => {
+        if (e.isTrusted || allowDialog()) return;
+        const link = e.target?.closest?.('a[href],area[href]');
+        if (link && /^_blank$/i.test(link.target)) e.preventDefault();
+    }, true);
+})()"#;
+
 /// The engine does not say how a new tab was asked for. This tells it before the click ends: the middle button, or Ctrl
 /// with the left one, opens a link in the background; with Shift the new tab comes to the front, as in Chrome.
 const BEHIND_JS: &str = r#"(()=>{const w=window.chrome&&chrome.webview;if(!w)return;const send=w.postMessage.bind(w);let was=0;
@@ -1821,7 +2024,7 @@ const g=Object.getOwnPropertyDescriptor(P,'brands'),h=P.getHighEntropyValues,j=P
 cv=l=>{const c=l.find(b=>/Chromium/.test(b.brand));return c?c.version:'$MAJOR'},
 f=(l,v)=>{let o=l.filter(b=>!/Edge/.test(b.brand));
 if(!o.some(b=>/Google Chrome/.test(b.brand)))o=o.concat({brand:'Google Chrome',version:cv(l)});
-if(!o.some(b=>/Madify/.test(b.brand)))o=o.concat({brand:'Madify',version:v});return o},
+if(!o.some(b=>/HYUN/.test(b.brand)))o=o.concat({brand:'HYUN',version:v});return o},
 w=o=>{if(o.brands)o.brands=f(o.brands,'$MAJOR');if(o.fullVersionList)o.fullVersionList=f(o.fullVersionList,'$FULL');return o};
 Object.defineProperty(P,'brands',{...g,get(){return f(g.get.call(this),'$MAJOR')}});
 P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=function(){return w(j.call(this))}})()"#;
@@ -1978,7 +2181,7 @@ fn private_bytes(pid: u32) -> Option<u64> {
 
 /// Process names and their private memory (the same number as the Memory column in Task Manager).
 pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
-    let mut out = vec![("Aplikasi Madify (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))];
+    let mut out = vec![("Aplikasi HYUN (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))];
     let Some(list) = env
         .and_then(|e| e.cast::<ICoreWebView2Environment8>().ok())
         .and_then(|e| unsafe { e.GetProcessInfos().ok() })

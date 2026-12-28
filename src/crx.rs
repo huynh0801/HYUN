@@ -471,7 +471,7 @@ pub fn adapt(dir: &Path, known: bool) -> std::io::Result<()> {
     let file = dir.join("manifest.json");
     let Some(mut m) = json(&file) else { return Ok(()) };
     let mut changed = put(&dir.join("madify-ekstensi.js"), SHIM.as_bytes())?;
-    changed |= put(&dir.join("madify-klik.html"), format!("<!doctype html><title>Madify</title>{TAG}").as_bytes())?;
+    changed |= put(&dir.join("madify-klik.html"), format!("<!doctype html><title>HYUN</title>{TAG}").as_bytes())?;
     if m["permissions"].as_array().is_some_and(|l| l.iter().any(|x| x == "userScripts")) {
         changed |= put(&dir.join("madify-skrip.js"), include_bytes!("../assets/skrip.js"))?;
         changed |= put(&dir.join("madify-kode.js"), include_bytes!("../assets/kode.js"))?;
@@ -547,7 +547,7 @@ pub fn fetch(dir: &Path, id: &str, wide: bool) -> Result<Info, String> {
         return Err(bad());
     }
     let raw = http_max("GET", &address(id, "%26installsource%3Dondemand", "redirect"), "", &[], MAX).map_err(|e| match e.as_str() {
-        "HTTP 204" | "HTTP 404" => tr("Chrome Web Store tidak menyediakan ekstensi ini untuk Madify.").into(),
+        "HTTP 204" | "HTTP 404" => tr("Chrome Web Store tidak menyediakan ekstensi ini untuk HYUN.").into(),
         _ => e,
     })?;
     let (key, zip) = split(&raw, id).ok_or_else(bad)?;

@@ -30,15 +30,15 @@ fn register(exe: &Path) -> windows::core::Result<()> {
     let prog = format!("Software\\Classes\\{PROG}");
     let caps = format!("{CLIENT}\\Capabilities");
     let mut all: Vec<(String, &str, String)> = vec![
-        (prog.clone(), "", "Madify Document".into()),
+        (prog.clone(), "", "HYUN Document".into()),
         (format!("{prog}\\DefaultIcon"), "", icon.clone()),
         (format!("{prog}\\shell\\open\\command"), "", open),
-        (format!("{prog}\\Application"), "ApplicationName", "Madify".into()),
+        (format!("{prog}\\Application"), "ApplicationName", "HYUN".into()),
         (format!("{prog}\\Application"), "ApplicationIcon", icon.clone()),
-        (CLIENT.into(), "", "Madify".into()),
+        (CLIENT.into(), "", "HYUN".into()),
         (format!("{CLIENT}\\DefaultIcon"), "", icon.clone()),
         (format!("{CLIENT}\\shell\\open\\command"), "", format!("\"{exe}\"")),
-        (caps.clone(), "ApplicationName", "Madify".into()),
+        (caps.clone(), "ApplicationName", "HYUN".into()),
         (caps.clone(), "ApplicationDescription", "Lightweight web browser written in Rust".into()),
         (caps.clone(), "ApplicationIcon", icon),
         (format!("{caps}\\StartMenu"), "StartMenuInternet", "Madify".into()),

@@ -1,3 +1,11 @@
+# HYUN
+
+Bản tùy chỉnh của [Madify](https://github.com/madriztra/Madify-Source) cho Windows với WebEco, tùy chỉnh thanh trình duyệt, bộ lọc theo trang và chế độ chỉ nghe YouTube. Chức năng tải media trên trang vẫn có sẵn.
+
+Chạy `./build.ps1 -Test` trong PowerShell để kiểm thử và đóng gói. Tên tệp đầu ra trong `dist/` vẫn dùng tiền tố `Madify` để tương thích với dự án gốc. Chạy `node --test tools/youtube-listen.test.cjs` để kiểm thử chế độ chỉ nghe.
+
+## Tài liệu gốc của Madify
+
 <p align="right"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a></p>
 
 <p align="center"><img src="assets/icon.png" width="112" alt="Madify icon"></p>

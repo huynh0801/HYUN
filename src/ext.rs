@@ -72,8 +72,12 @@ impl App {
     /// Bring the ad blocker in line with the settings, in the open tabs as well.
     pub(super) fn switch_blocker(&self) {
         engine::ADBLOCK.set(self.set.adblock);
-        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
-            v.use_blocker(false);
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if let Some(v) = &tab.view {
+                v.shield_script();
+                v.use_blocker(false);
+                self.apply_elements(i);
+            }
         }
     }
 
@@ -548,7 +552,7 @@ impl App {
         } else if self.ext_busy.is_some() {
             "Mengunduh…"
         } else {
-            "Pasang di Madify"
+            "Pasang di HYUN"
         })
     }
 
@@ -588,7 +592,7 @@ impl App {
         }
         let y1 = y0 + s(100);
         if list.is_empty() {
-            let m = if self.private { "Ekstensi tidak berjalan di jendela privat." } else { "Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Madify." };
+            let m = if self.private { "Ekstensi tidak berjalan di jendela privat." } else { "Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di HYUN." };
             self.empty(&c, rect(x, y1, w, s(160)), "\u{EA86}", tr(m));
         }
         for (at, i) in list.into_iter().enumerate() {

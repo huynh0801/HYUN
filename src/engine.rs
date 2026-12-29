@@ -745,26 +745,41 @@ impl View {
             let pressed = behind.clone();
             // When Ctrl+S was last pressed on this page. A message from the page alone does not open the dialog.
             let saving: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
+            // Burst limiter for forced cross-site new-tab spam (event-driven, zero polling).
+            let last_popup: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
             web.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |w, a| {
                     let Some(a) = a else { return Ok(()) };
                     if !flag(|p| a.IsUserInitiated(p)) {
                         return a.SetHandled(true); // pop-up without a click: block
                     }
+                    let has_size = a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p)));
+                    let back = id != POP_ID && behind.get().is_some_and(|t| t.elapsed().as_secs() < 5);
                     if let (Some(w), true) = (w, ADBLOCK.get()) {
-                        if crate::blocker::is_ad_page(&read(|p| a.Uri(p)), &read(|p| w.Source(p)), true) {
+                        let (to, from) = (read(|p| a.Uri(p)), read(|p| w.Source(p)));
+                        if crate::blocker::should_block_new_window(&to, &from, has_size) {
                             BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                             return a.SetHandled(true);
+                        }
+                        let cross_site = !from.is_empty()
+                            && !to.is_empty()
+                            && crate::store::host_of(&to).to_ascii_lowercase() != crate::store::host_of(&from).to_ascii_lowercase();
+                        if cross_site && !has_size && !back {
+                            let now = std::time::Instant::now();
+                            if last_popup.get().is_some_and(|t| now.duration_since(t).as_millis() < 800) {
+                                BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                                return a.SetHandled(true);
+                            }
+                            last_popup.set(Some(now));
                         }
                     }
                     // Windows with a specific size (such as Google sign-in) need window.opener, so let WebView2
                     // open them as real windows.
-                    if a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p))) {
+                    if has_size {
                         return Ok(());
                     }
                     a.SetHandled(true)?;
                     let u = read(|p| a.Uri(p));
-                    let back = id != POP_ID && behind.get().is_some_and(|t| t.elapsed().as_secs() < 5);
                     post(if back { Ev::OpenBack(id, u.into()) } else { Ev::OpenTab(id, u) });
                     Ok(())
                 })),
@@ -1101,6 +1116,8 @@ impl View {
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &d2)?;
                 let d4 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(WALL_JS), &d4)?;
+                let d7 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(POPUP_GUARD), &d7)?;
             }
             let meta = serde_json::json!({
                 "userAgent": ua,
@@ -1738,6 +1755,107 @@ const size=v=>v.clientWidth*v.clientHeight;
 const v=all.filter(v=>v.readyState>0).sort((a,b)=>(a.paused-b.paused)||size(b)-size(a))[0];
 if(!v)return 'none';v.disablePictureInPicture=false;
 try{await v.requestPictureInPicture();return 'on'}catch(e){return String(e)}})()"#;
+
+/// Event-driven anti-popunder guard (zero polling, zero MutationObserver).
+/// Blocks click-borrowed `window.open`, detached/synthetic `<a target="_blank">.click()`,
+/// hidden `<form target="_blank">.submit()`, and invisible clickjack overlays while preserving
+/// real links, OAuth/sign-in dialogs (sized popups on interactive buttons), and file downloads.
+const POPUP_GUARD: &str = r#"(()=>{
+    const open = window.open;
+    let lastTs = -1, lastEl = null;
+    const isSelfTarget = t => /^_(self|top|parent)$/i.test(String(t || '').trim());
+    const isLinkNewTab = t => { const s = String(t || '').trim(); return !!s && !isSelfTarget(s); };
+    const hasDialogFeatures = f => /\b(?:width|height|popup)\s*=/i.test(String(f || ''));
+    const isControl = el => !!el?.closest?.('a[href],area[href],button,[role="button"],input[type="button"],input[type="submit"],[role="menuitem"]');
+    const resolveUrl = u => { try { return new URL(String(u || ''), document.baseURI); } catch { return null; } };
+    const isSameOrigin = u => { const r = resolveUrl(u); return !!r && (r.protocol === 'http:' || r.protocol === 'https:') && r.origin === location.origin; };
+    const isBlankOrJs = u => { const s = String(u == null ? '' : u).trim(); return !s || /^about:blank$/i.test(s) || /^javascript:/i.test(s); };
+    const isRedirectPath = u => { const r = resolveUrl(u); return !!r && /\/(?:out|go|click|redirect|aff|pop|ads?)(?:\/|\?|$)/i.test(r.pathname); };
+    const isTransparentBg = bg => !bg || bg === 'transparent' || /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)$/i.test(bg);
+    const isClickjackOverlay = link => {
+        if (!link || typeof getComputedStyle !== 'function') return false;
+        try {
+            const cs = getComputedStyle(link);
+            if (parseFloat(cs.opacity) < 0.08 || cs.visibility === 'hidden') return true;
+            if (cs.position === 'fixed' || cs.position === 'absolute') {
+                const r = typeof link.getBoundingClientRect === 'function' ? link.getBoundingClientRect() : null;
+                if (!r) return false;
+                const noContent = (!link.querySelector || !link.querySelector('img,svg,picture,canvas')) && (link.textContent || '').trim().length < 3;
+                const clearBg = (!cs.backgroundImage || cs.backgroundImage === 'none') && isTransparentBg(cs.backgroundColor);
+                const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+                const huge = (r.width >= vw * 0.5 && r.height >= vh * 0.45) || (r.width * r.height >= vw * vh * 0.25);
+                const playerTrap = r.width >= 200 && r.height >= 120 && parseFloat(cs.zIndex || '0') >= 10;
+                if (noContent && clearBg && (huge || playerTrap)) return true;
+            }
+        } catch {}
+        return false;
+    };
+    const track = e => { if (e.isTrusted) { lastTs = performance.now(); lastEl = e.target; } };
+    for (const type of ['pointerdown', 'keydown', 'click']) addEventListener(type, track, true);
+
+    window.open = function(url, target, features, ...args) {
+        if (isSelfTarget(target)) return open.call(window, url, target, features, ...args);
+        const fresh = lastTs >= 0 && (performance.now() - lastTs) <= 1000 && navigator.userActivation?.isActive;
+        if (!fresh) return null;
+        if (isBlankOrJs(url)) {
+            if (hasDialogFeatures(features) && isControl(lastEl)) {
+                return open.call(window, url, target, features, ...args);
+            }
+            return null;
+        }
+        const resolved = resolveUrl(url);
+        const link = lastEl?.closest?.('a[href],area[href]');
+        if (link && resolved && resolved.href === link.href && !isClickjackOverlay(link)) {
+            return open.call(window, url, target, features, ...args);
+        }
+        if (isControl(lastEl)) {
+            if (hasDialogFeatures(features)) return open.call(window, url, target, features, ...args);
+            if (isSameOrigin(url) && !isRedirectPath(url)) return open.call(window, url, target, features, ...args);
+        }
+        return null;
+    };
+
+    addEventListener('click', e => {
+        const link = e.target?.closest?.('a[href],area[href]');
+        if (!link || !isLinkNewTab(link.target)) return;
+        if (!e.isTrusted) {
+            if (link.hasAttribute?.('download')) return;
+            e.preventDefault();
+            e.stopImmediatePropagation?.();
+            return;
+        }
+        if (!isSameOrigin(link.href) && isClickjackOverlay(link)) {
+            e.preventDefault();
+            e.stopImmediatePropagation?.();
+            try { link.style.pointerEvents = 'none'; } catch {}
+        }
+    }, true);
+
+    const guardProtoClick = Ctor => {
+        const proto = Ctor && Ctor.prototype;
+        if (!proto || typeof proto.click !== 'function') return;
+        const orig = proto.click;
+        proto.click = function(...args) {
+            if (isLinkNewTab(this.target) && !this.hasAttribute?.('download')) {
+                if (!this.isConnected || !isSameOrigin(this.href || '')) return;
+            }
+            return orig.apply(this, args);
+        };
+    };
+    guardProtoClick(typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement);
+    guardProtoClick(typeof HTMLAreaElement !== 'undefined' && HTMLAreaElement);
+
+    if (typeof HTMLFormElement !== 'undefined' && typeof HTMLFormElement.prototype.submit === 'function') {
+        const origSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function(...args) {
+            if (isLinkNewTab(this.target)) {
+                const action = this.getAttribute?.('action') || this.action || location.href;
+                if (!this.isConnected || !isSameOrigin(action)) return;
+            }
+            return origSubmit.apply(this, args);
+        };
+    }
+})()"#;
 
 /// The page side of the ad blocker, Brave style: hide common ad units on EVERY site, and on YouTube remove video
 /// ads from the player API response (adPlacements/adSlots/playerAds) before the player reads it, then skip any ad

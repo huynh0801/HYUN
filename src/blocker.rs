@@ -90,6 +90,21 @@ pub fn is_ad_page(url: &str, page: &str, asked: bool) -> bool {
     !to.is_empty() && !from.is_empty() && base(&to) != base(from) && listed(&text(if asked { "popups.txt" } else { "hosts.txt" }), &to)
 }
 
+/// Decide whether a user-initiated `NewWindowRequested` navigation should be blocked by the ad blocker.
+/// Blocks empty/`about:blank` popunder staging tabs (unless a sized dialog window), known popup hosts,
+/// cross-site ad/tracker hosts (`hosts.txt` + `store::BLOCKED`).
+pub fn should_block_new_window(to: &str, from: &str, has_size: bool) -> bool {
+    let trimmed = to.trim();
+    if !has_size && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")) {
+        return true;
+    }
+    if is_ad_page(trimmed, from, true) || is_ad_request(trimmed, from) {
+        return true;
+    }
+    let (h_to, h_from) = (host_of(trimmed).to_ascii_lowercase(), host_of(from).to_ascii_lowercase());
+    !h_to.is_empty() && !h_from.is_empty() && base(&h_to) != base(&h_from) && crate::store::is_blocked(trimmed)
+}
+
 /// How many of these hosts, asked for by `page`, are ad hosts.
 pub fn count_ads(hosts: &[&str], page: &str) -> u64 {
     let (list, from) = (text("hosts.txt"), base(host_of(page)));
@@ -156,5 +171,19 @@ mod tests {
         assert!(!is_ad_page("https://news.com/", "https://www.news.com/", false));
         assert!(!is_ad_page("https://github.com/", "https://news.com/", false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_window_blocker_stops_popunders_and_keeps_legit_links() {
+        let site = "https://stream.example/watch";
+        assert!(should_block_new_window("about:blank", site, false));
+        assert!(should_block_new_window("", site, false));
+        assert!(!should_block_new_window("about:blank", site, true));
+        assert!(should_block_new_window("https://trk.adsterra.com/go", site, false));
+        assert!(should_block_new_window("https://go.popads.net/x", site, false));
+        assert!(should_block_new_window("https://ad.doubleclick.net/clk", site, false));
+        assert!(!should_block_new_window("https://github.com/madriztra/Madify", site, false));
+        assert!(!should_block_new_window("https://accounts.google.com/o/oauth2/auth", site, true));
+        assert!(!should_block_new_window("https://stream.example/next", site, false));
     }
 }

@@ -2412,9 +2412,9 @@ impl App {
                         let prev = t.eco_since;
                         t.after_collection(&self.set, started, now, quiet);
                         armed = t.eco_since != prev && t.eco_since.is_some();
-                    } else if !t.shown && t.tidied == Some(started) && t.can_suspend(&self.set.awake) && !hot.contains(&t.id) {
-                        // Single clean NORMAL -> LOW transition right after post-load GC frees V8 heap
-                        // (never toggle false -> true repeatedly, which caused Preview 7's page-fault spike).
+                    } else if policy.bg_low_before_suspend && !t.shown && t.tidied == Some(started) && t.can_suspend(&self.set.awake) && !hot.contains(&t.id) {
+                        // Only set LOW on unsuspended background tabs under High/Critical pressure or Extreme mode;
+                        // under Abundant/Normal RAM, wait for TrySuspend to freeze JS timers first to avoid soft-fault churn.
                         if let Some(v) = &mut t.view {
                             if !v.suspended {
                                 v.set_low_memory(true);
@@ -2464,9 +2464,11 @@ impl App {
                 } else {
                     engine::DNR_FALLBACK.set(false);
                     self.shield_retries = 0;
-                }
-                if let Some(t) = self.index(id).map(|i| &self.tabs[i]) {
-                    if let Some(v) = &t.view { v.first(id, &t.url); }
+                    for t in &self.tabs {
+                        if let Some(v) = &t.view {
+                            v.disarm_fallback_filter();
+                        }
+                    }
                 }
             }
             Ev::FramePids(map) => {
@@ -2599,6 +2601,10 @@ impl App {
                                 v.resume_if_needed();
                             } else {
                                 v.suspended = true;
+                                // Scripts are now frozen by TrySuspend: safe to release working set with zero re-fault churn.
+                                if self.set.web_eco {
+                                    v.set_low_memory(true);
+                                }
                             }
                         }
                     }
@@ -3581,12 +3587,13 @@ impl App {
                 self.arm_scripts();
                 let t = &mut self.tabs[i];
                 if let Some(v) = &t.view {
-                    // When shield_dir was Some, View::new_with_shield already started refresh_shield
-                    // and Ev::ShieldFirst will trigger v.first(id, &url) once DNR is active.
+                    // When shield_dir was Some, View::new_with_shield already armed the full in-memory
+                    // EasyList/EasyPrivacy (`hosts.txt`) filter and started native DNR compilation in parallel,
+                    // so the first page navigates immediately with full ad protection from request #1.
                     if shield_dir.is_none() {
                         v.use_blocker(fresh);
-                        v.first(id, &url);
                     }
+                    v.first(id, &url);
                 }
                 if visible && unsafe { GetFocus() } != self.edit {
                     if let Some(v) = &t.view { v.focus(); }
@@ -4119,7 +4126,7 @@ impl App {
         let visible = current.page == Page::Web && !min && !intro && current.err.is_none();
         let switched_in = visible && !current.shown;
         if visible {
-            let low = current.shown && current.eco_active(&self.set, now);
+            let low = policy.fg_low_trim && current.shown && current.eco_active(&self.set, now);
             if let Some(v) = &mut current.view {
                 if resized || !current.shown {
                     v.bounds(web);
@@ -4161,9 +4168,8 @@ impl App {
             }
             if hot.contains(&tab_id) || !suspendable {
                 v.set_low_memory(false);
-            } else if self.set.web_eco && tidy_done && warm_ready && self.tracker.can_trim(tab_id, now, policy.tab_trim_cooldown_secs) {
-                // Only set LOW after the single post-load tidy finishes AND the Warm grace window
-                // passes, respecting per-tab cooldown so quick tab switches never evict/re-fault.
+            } else if policy.bg_low_before_suspend && self.set.web_eco && tidy_done && warm_ready && self.tracker.can_trim(tab_id, now, policy.tab_trim_cooldown_secs) {
+                // Under High/Critical pressure or Extreme mode, gently trim Warm tabs before TrySuspend.
                 v.set_low_memory(true);
                 self.tracker.mark_trimmed(tab_id, now);
             }

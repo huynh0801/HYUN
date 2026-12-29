@@ -11,27 +11,85 @@ pub const ID: &str = "kmdkaccepiamihbeachklbeneiiehebj";
 
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
+const IMMUTABLE_FILTER_FILES: &[&str] = &[
+    "ads.json",
+    "hide.css",
+    "sites.txt",
+    "hosts.txt",
+    "popups.txt",
+    "LICENSE.txt",
+    "base-manifest.json",
+];
+
+fn unpack_zip_to(dest: &Path, stamp: &str) -> Option<()> {
+    let _ = std::fs::remove_dir_all(dest);
+    std::fs::create_dir_all(dest).ok()?;
+    let zip = dest.join("paket.zip");
+    std::fs::write(&zip, PACK).ok()?;
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\tar.exe");
+    let run = std::process::Command::new(tar).arg("-xf").arg(&zip).arg("-C").arg(dest).creation_flags(0x0800_0000).status().ok()?;
+    let _ = std::fs::remove_file(&zip);
+    if !run.success() {
+        return None;
+    }
+    std::fs::copy(dest.join("manifest.json"), dest.join("base-manifest.json")).ok()?;
+    std::fs::write(dest.join("cap"), stamp).ok()?;
+    Some(())
+}
+
+/// Shared version-stamped read-only filter cache so fresh profiles skip spawning `tar.exe`.
+fn shared_filter_cache(stamp: &str) -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let cache = local.join("Madify").join("cache").join(format!("pemblokir-{stamp}"));
+    if std::fs::read_to_string(cache.join("cap")).ok().as_deref() == Some(stamp)
+        && IMMUTABLE_FILTER_FILES.iter().all(|f| cache.join(f).is_file())
+    {
+        return Some(cache);
+    }
+    let tmp = local.join("Madify").join("cache").join(format!("pemblokir-{stamp}.tmp-{}", std::process::id()));
+    unpack_zip_to(&tmp, stamp)?;
+    if cache.exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    } else if std::fs::rename(&tmp, &cache).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        if std::fs::read_to_string(cache.join("cap")).ok().as_deref() != Some(stamp) {
+            return None;
+        }
+    }
+    Some(cache)
+}
+
+fn link_or_copy_from_cache(cache: &Path, dest: &Path, stamp: &str) -> Option<()> {
+    let _ = std::fs::remove_dir_all(dest);
+    std::fs::create_dir_all(dest).ok()?;
+    for name in IMMUTABLE_FILTER_FILES {
+        let src = cache.join(name);
+        let dst = dest.join(name);
+        if std::fs::hard_link(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).ok()?;
+        }
+    }
+    // Always copy mutable manifest so per-site shield updates never touch the shared cache.
+    std::fs::copy(cache.join("base-manifest.json"), dest.join("manifest.json")).ok()?;
+    std::fs::write(dest.join("exceptions.json"), b"[]").ok()?;
+    std::fs::write(dest.join("cap"), stamp).ok()?;
+    Some(())
+}
+
 /// Unpack the full ad blocker package next to the other data.
-/// P0 safety invariant: always loads the complete 13,176-rule EasyList + EasyPrivacy ruleset
+/// P0 safety invariant: always provides the complete EasyList + EasyPrivacy ruleset
 /// before the very first page navigation — never leaves an unprotected first-page gap.
 pub fn prepare(dir: &Path, sites: &crate::shield::Sites, private: bool) -> Option<bool> {
     let (home, new) = (dir.join("pemblokir"), dir.join("pemblokir.baru"));
     let stamp = env!("HYUN_FILTER_STAMP");
     let fresh = std::fs::read_to_string(home.join("cap")).ok().as_deref() != Some(stamp);
     if fresh {
-        let _ = std::fs::remove_dir_all(&new);
-        std::fs::create_dir_all(&new).ok()?;
-        let zip = new.join("paket.zip");
-        std::fs::write(&zip, PACK).ok()?;
-        let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\tar.exe");
-        let run = std::process::Command::new(tar).arg("-xf").arg(&zip).arg("-C").arg(&new).creation_flags(0x0800_0000).status().ok()?;
-        std::fs::remove_file(&zip).ok()?;
-        if !run.success() {
-            return None;
+        let seeded = shared_filter_cache(stamp)
+            .and_then(|cache| link_or_copy_from_cache(&cache, &new, stamp));
+        if seeded.is_none() {
+            unpack_zip_to(&new, stamp)?;
         }
-        std::fs::copy(new.join("manifest.json"), new.join("base-manifest.json")).ok()?;
         crate::shield::configure(&new, sites)?;
-        std::fs::write(new.join("cap"), stamp).ok()?;
         if home.exists() {
             std::fs::remove_dir_all(&home).ok()?;
         }

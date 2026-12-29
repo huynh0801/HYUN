@@ -299,6 +299,12 @@ pub struct AdaptivePolicy {
     /// preventing immediate evict/re-fault churn on quick tab switches.
     pub warm_grace_secs: u64,
     pub bg_tidy_enabled: bool,
+    /// Whether the active foreground tab (including YouTube playback) should pulse `LOW` memory target.
+    /// Disabled under Abundant/Normal RAM in Balanced/Performance to eliminate active soft page-fault churn.
+    pub fg_low_trim: bool,
+    /// Whether still-awake (unsuspended) background tabs should be pinned to `LOW` before `TrySuspend` freezes them.
+    /// Disabled under Abundant/Normal RAM in Balanced/Performance so background JS timers do not thrash soft faults.
+    pub bg_low_before_suspend: bool,
     pub tab_trim_cooldown_secs: u64,
     /// Strictly `None` whenever `user_discard_min == 0` ("Never").
     pub auto_discard_secs: Option<u64>,
@@ -349,8 +355,8 @@ impl AdaptivePolicy {
                 let cap = match tier {
                     PressureTier::Critical => 5,
                     PressureTier::High => if mid_tabs { 8 } else { 12 },
-                    PressureTier::Normal => if many_tabs { 15 } else if mid_tabs { 20 } else { user_sleep_secs },
-                    PressureTier::Abundant => if many_tabs { 20 } else { user_sleep_secs },
+                    PressureTier::Normal => if many_tabs { 12 } else if mid_tabs { 14 } else { 18 },
+                    PressureTier::Abundant => if many_tabs { 14 } else if mid_tabs { 16 } else { 20 },
                 };
                 // Keep 1 recent tab warm unconditionally and expand up to 3 Hot tabs when
                 // the user actively toggles back and forth between tabs; gently trim bonus
@@ -367,9 +373,8 @@ impl AdaptivePolicy {
                 } else if browser_ram_mb >= 450 {
                     bonus = bonus.min(1);
                 }
-                // One post-load GC while pages are resident (gated by Tab::tidying so LOW trim
-                // fires only once after GC completes) keeps 5-tab Commit ~55 MiB lower than
-                // skipping background GC, without Preview 7's double-evict fault spike.
+                // One post-load GC while pages are resident keeps Commit low; `TrySuspend` then
+                // freezes idle background tabs cleanly before `LOW` target is applied.
                 (cap, hot, bonus, win, grace, true, 90)
             }
             EcoMode::Extreme => {
@@ -436,6 +441,17 @@ impl AdaptivePolicy {
             reclaim_cooldown_secs = reclaim_cooldown_secs.max(120);
         }
 
+        let fg_low_trim = match mode {
+            EcoMode::Performance => matches!(tier, PressureTier::High | PressureTier::Critical),
+            EcoMode::Balanced => matches!(tier, PressureTier::High | PressureTier::Critical) || browser_ram_mb >= 480,
+            EcoMode::Extreme => true,
+        };
+        let bg_low_before_suspend = match mode {
+            EcoMode::Performance => false,
+            EcoMode::Balanced => matches!(tier, PressureTier::High | PressureTier::Critical),
+            EcoMode::Extreme => true,
+        };
+
         Self {
             mode,
             sleep_secs,
@@ -444,6 +460,8 @@ impl AdaptivePolicy {
             hot_window_secs,
             warm_grace_secs,
             bg_tidy_enabled,
+            fg_low_trim,
+            bg_low_before_suspend,
             tab_trim_cooldown_secs,
             auto_discard_secs,
             video_startup_wait_secs,

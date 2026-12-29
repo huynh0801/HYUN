@@ -1,7 +1,14 @@
 fn main() {
+    // Compute the existing filter cache stamp once per package, not per process.
+    println!("cargo:rerun-if-changed=assets/blocker.zip");
+    let pack = std::fs::read("assets/blocker.zip").expect("read bundled filters");
+    let stamp = pack.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193));
+    println!("cargo:rustc-env=HYUN_FILTER_STAMP=site1-{stamp:08x}");
     println!("cargo:rerun-if-changed=assets/madify.ico");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/madify.ico");
+    println!("cargo:rerun-if-changed=assets/hyun-private.ico");
+    res.set_icon_with_id("assets/hyun-private.ico", "2");
     // Complete PE metadata: antivirus programs misjudge a file with a clear identity (company name, copyright,
     // version) less often than one without.
     res.set("ProductName", "HYUN");
@@ -17,7 +24,7 @@ fn main() {
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="HYUN.Browser" version="1.2.3.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="HYUN.Browser" version="1.0.0.1" processorArchitecture="*"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
     <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
   </requestedPrivileges></security></trustInfo>

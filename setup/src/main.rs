@@ -9,6 +9,7 @@ mod gfx;
 mod lang;
 #[path = "../../src/scene.rs"]
 mod scene;
+mod sha256;
 mod work;
 
 use gfx::*;
@@ -473,7 +474,7 @@ fn run_silent(mode: Mode, target: Option<PathBuf>) -> i32 {
         Mode::Update => work::update(&target.unwrap_or_default(), |_| ()),
         Mode::Install => {
             let old = work::installed();
-            if old.as_ref().is_some_and(|(_, v)| work::order(v) > work::order(env!("CARGO_PKG_VERSION"))) {
+            if old.as_ref().is_some_and(|(_, v, ep)| work::compare_installed(v, *ep, env!("CARGO_PKG_VERSION")) == Greater) {
                 return 3;
             }
             // As in the window: reinstalling does not create shortcuts that may have been deleted on purpose.
@@ -487,9 +488,44 @@ fn run_silent(mode: Mode, target: Option<PathBuf>) -> i32 {
     }
 }
 
+fn run_verify(out_path: Option<PathBuf>) -> i32 {
+    let wv2 = work::has_webview();
+    let (ok, report) = match work::verify_embedded() {
+        Ok((bytes, sha)) => (
+            true,
+            format!(
+                "{{\"ok\":true,\"version\":\"{}\",\"embedded_bytes\":{},\"sha256\":\"{}\",\"webview2_present\":{}}}\n",
+                env!("CARGO_PKG_VERSION"),
+                bytes,
+                sha,
+                wv2
+            ),
+        ),
+        Err(e) => (
+            false,
+            format!(
+                "{{\"ok\":false,\"version\":\"{}\",\"error\":\"{}\",\"webview2_present\":{}}}\n",
+                env!("CARGO_PKG_VERSION"),
+                e.replace('"', "'"),
+                wv2
+            ),
+        ),
+    };
+    if let Some(p) = out_path {
+        let _ = std::fs::write(&p, &report);
+    } else {
+        print!("{report}");
+    }
+    if ok { 0 } else { 1 }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let has = |n: &str| args.iter().position(|a| a == n);
+    if let Some(idx) = has("--verify") {
+        let out = args.get(idx + 1).map(PathBuf::from);
+        std::process::exit(run_verify(out));
+    }
     let mode = if has("--uninstall").is_some() { Mode::Remove } else if has("--update").is_some() { Mode::Update } else { Mode::Install };
     let silent = args.iter().any(|a| a.eq_ignore_ascii_case("--silent") || a.eq_ignore_ascii_case("/S"));
     work::tidy();
@@ -547,7 +583,7 @@ fn main() {
             }
         });
         let found = if mode == Mode::Install { work::installed() } else { None };
-        let old = found.as_ref().map(|(_, v)| (v.clone(), work::order(v).cmp(&work::order(env!("CARGO_PKG_VERSION")))));
+        let old = found.as_ref().map(|(_, v, ep)| (v.clone(), work::compare_installed(v, *ep, env!("CARGO_PKG_VERSION"))));
         let exe = found.map(|f| f.0);
         // Reinstalling does not create new shortcuts that may have been deleted on purpose.
         let shortcuts = mode == Mode::Install && old.is_none();

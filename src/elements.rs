@@ -80,11 +80,11 @@ impl App {
 
     pub(super) fn apply_elements(&self, i: usize) {
         let Some(v) = &self.tabs[i].view else { return };
-        if !crate::shield::full(&v.source()) {
+        let url = v.source();
+        if !crate::shield::full(&url) {
             v.run_element_script(STOP, None);
             return;
         }
-        let url = v.source();
         let Some(o) = origin(&url) else { return };
         let site = self.element_site(i, o);
         let auto = !site.is_some_and(|s| s.paused);

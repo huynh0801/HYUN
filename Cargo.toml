@@ -1,9 +1,9 @@
 [package]
 name = "madify"
-version = "1.2.3"
+version = "1.0.0-rc.1"
 edition = "2021"
-description = "A light web browser for Windows, written in Rust"
-repository = "https://github.com/madriztra/Madify"
+description = "HYUN — A light, resource-efficient web browser for Windows, written in Rust"
+repository = "https://github.com/huynh0801/HYUN"
 
 [workspace]
 members = ["setup"]

@@ -18,10 +18,11 @@ mod passwords;
 mod scene;
 mod shell;
 mod store;
+mod sysmem;
 mod translate;
 mod update;
 
-use app::{dispatch, drain, key_to_cmd, App, Ev, APP, MAIN, SETTING_TEXT, WM_DRAIN};
+use app::{dispatch, drain, key_to_cmd, Ev, APP, MAIN, SETTING_TEXT, WM_DRAIN};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -153,30 +154,80 @@ pub fn menu_mode(dark: bool) {
     }
 }
 
+/// True only when `MADIFY_PROFILE` env var is set (zero allocations in normal runs).
+pub fn prof_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MADIFY_PROFILE").is_some())
+}
+
+/// Optional startup phase profiler enabled only when `MADIFY_PROFILE` is set.
+pub fn prof(stage: &str) {
+    use std::sync::OnceLock;
+    static START: OnceLock<Option<(std::time::Instant, Option<PathBuf>)>> = OnceLock::new();
+    let cfg = START.get_or_init(|| {
+        let v = std::env::var("MADIFY_PROFILE").ok()?;
+        let p = (!v.is_empty() && v != "1").then(|| PathBuf::from(v));
+        Some((std::time::Instant::now(), p))
+    });
+    if let Some((t0, path)) = cfg {
+        let line = format!("PROF {:.1}ms {stage}\n", t0.elapsed().as_secs_f64() * 1000.0);
+        if let Some(p) = path {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+            }
+        } else {
+            eprint!("{line}");
+        }
+    }
+}
+
 unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -> windows::core::Result<()> {
+    prof("run_enter");
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    gfx::startup();
+    let mut startup = app::Startup::read(&dir, private, url);
+    prof("startup_read");
+    if private {
+        // Keep the private icon separate from the pinned, normal taskbar group.
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!("HYUN.Browser.Private"));
+    }
     let inst: HINSTANCE = GetModuleHandleW(None)?.into();
     let base = WNDCLASSW {
         hInstance: inst,
         hCursor: LoadCursorW(None, IDC_ARROW)?,
-        hIcon: LoadIconW(Some(inst), PCWSTR(1 as _)).unwrap_or_default(),
+        hIcon: LoadIconW(Some(inst), PCWSTR(if private { 2 } else { 1 } as _)).unwrap_or_default(),
         lpszClassName: CLASS,
         lpfnWndProc: Some(main_proc),
         style: CS_DBLCLKS,
         ..Default::default()
     };
     RegisterClassW(&base);
-    RegisterClassW(&WNDCLASSW { lpszClassName: POPUP, lpfnWndProc: Some(popup_proc), style: CS_DROPSHADOW, ..base });
-    RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: CS_DROPSHADOW, ..base });
-    RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
-
     let dpi = GetDpiForSystem() as i32;
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0), CLASS, w!("HYUN"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
     )?;
     MAIN.set(hwnd);
+    // Kick off WebView2 environment creation BEFORE GDI+ startup, auxiliary windows, and secondary
+    // config loads so WebView2 browser-process boot overlaps with Rust UI initialization.
+    startup.kick_env(&dir, private);
+    prof("env_kicked");
+    gfx::startup();
+    if private {
+        gfx::use_private_mark();
+    }
+    prof("gfx_ready");
+    RegisterClassW(&WNDCLASSW { lpszClassName: POPUP, lpfnWndProc: Some(popup_proc), style: CS_DROPSHADOW, ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: CS_DROPSHADOW, ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
+    if private {
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let size = GetSystemMetricsForDpi(metric, GetDpiForWindow(hwnd));
+            if let Ok(icon) = LoadImageW(Some(inst), PCWSTR(2 as _), IMAGE_ICON, size, size, LR_SHARED) {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+    }
     if !private {
         let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
     }
@@ -194,10 +245,9 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     for w in [popup, menu] {
         let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
     }
-    let app = App::new(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
-    APP.set(Some(app));
     // A tab has to exist first: ShowWindow triggers WM_SIZE immediately.
-    APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url));
+    startup.open(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
+    prof("app_open");
     let big = APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
         let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
         // The monitor may have been unplugged: the title bar must stay reachable.
@@ -209,6 +259,8 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         let _ = SetWindowPlacement(hwnd, &wp);
         p.4
     });
+    // Drain early so EnvReady can kick off CreateCoreWebView2ControllerWithOptions before ShowWindow paints.
+    drain();
     // Apply WM_NCCALCSIZE: the default title bar disappears and the tab bar moves to the top.
     let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     let _ = ShowWindow(hwnd, if big { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
@@ -495,6 +547,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             3 => Ev::DlTick,
             4 => Ev::Peek,
             5 => Ev::SideTick,
+            6 => Ev::EcoTick,
             _ => Ev::Tick,
         }),
         WM_SETTINGCHANGE => dispatch(Ev::Theme),
@@ -591,6 +644,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ENDSESSION => dispatch(Ev::Save),
         WM_CLOSE => dispatch(Ev::Cmd(app::Cmd::Quit)),
         WM_DESTROY => {
+            for id in 1..=6 {
+                let _ = KillTimer(Some(hwnd), id);
+            }
             let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
             drop(app);
             PostQuitMessage(0);
@@ -709,7 +765,7 @@ pub fn pick_image(owner: HWND) -> Option<PathBuf> {
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_DONTADDTORECENT,
         ..Default::default()
     };
     if !unsafe { GetOpenFileNameW(&mut o) }.as_bool() {
@@ -809,6 +865,41 @@ pub fn pick_marks(owner: HWND) -> Option<PathBuf> {
 
 pub fn save_marks_as(owner: HWND) -> Option<PathBuf> {
     marks_dialog(owner, lang::tr("Ekspor bookmark"), true)
+}
+
+fn backup_dialog(owner: HWND, title: &str, save: bool) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    if save {
+        for (d, c) in buf.iter_mut().zip("hyun-profile-backup.json".encode_utf16()) {
+            *d = c;
+        }
+    }
+    let title = HSTRING::from(title);
+    let filter: Vec<u16> = "HYUN Profile Backup (*.json)\0*.json\0\0".encode_utf16().collect();
+    let mut o = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: w!("json"),
+        Flags: OFN_NOCHANGEDIR | OFN_HIDEREADONLY | if save { OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST } else { OFN_FILEMUSTEXIST },
+        ..Default::default()
+    };
+    if !unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } }.as_bool() {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16_lossy(&buf[..n]).into())
+}
+
+pub fn save_backup_as(owner: HWND) -> Option<PathBuf> {
+    backup_dialog(owner, lang::tr("Cadangkan profil"), true)
+}
+
+pub fn pick_backup(owner: HWND) -> Option<PathBuf> {
+    backup_dialog(owner, lang::tr("Pulihkan profil"), false)
 }
 
 // Written out here so that one more library feature does not have to be built.

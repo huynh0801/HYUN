@@ -181,12 +181,19 @@ const KEY: u8 = 17;
 const SCALE: u8 = 13;
 /// How the vertical tabs open.
 const SIDE: u8 = 18;
+/// WebEco 2.0 mode selector (kept outside bar::TINT..=bar::RESET = 19..=25).
+const ECO_MODE: u8 = 26;
 
 const SCALES: [u32; 5] = [90, 100, 110, 125, 150];
 const SLEEPS: [u64; 4] = [15, 30, 60, 300];
 const DISCARDS: [u64; 4] = [0, 5, 15, 30];
 const LIMITS: [u64; 4] = [0, 500, 800, 1500];
 const BURNS: [u64; 4] = [5, 10, 30, 60];
+const ECO_MODES: [crate::sysmem::EcoMode; 3] = [
+    crate::sysmem::EcoMode::Performance,
+    crate::sysmem::EcoMode::Balanced,
+    crate::sysmem::EcoMode::Extreme,
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Look {
@@ -313,9 +320,6 @@ impl App {
         toggles(&self.set)
     }
 
-    pub(super) fn moving(&self) -> bool {
-        !self.minimized && (self.easing() || self.intro.is_some() || self.tabs.iter().any(|t| t.loading))
-    }
     /// A button or switch is changing.
     pub(super) fn easing(&self) -> bool {
         self.intro_moving()
@@ -703,7 +707,7 @@ impl App {
             let buf = part.as_ref().unwrap_or(whole);
             self.content = RECT { left: 0, right: real.right - side, ..real };
             match self.tabs[self.active].page {
-                Page::Home => self.paint_home(buf),
+                Page::Home => self.paint_home(buf, side_x(side, buf.w, whole.w), whole.w),
                 Page::Settings => self.paint_settings(buf),
                 Page::Downloads => self.paint_downloads(buf),
                 Page::Extensions => self.paint_exts(buf),
@@ -731,7 +735,7 @@ impl App {
         if top > 0 {
             // Parts of the page scrolled under the toolbar must not catch clicks.
             self.hits.iter_mut().for_each(|(r, _)| r.top = r.top.max(top));
-            self.paint_chrome(&buf, r.right);
+            self.paint_chrome(&buf, r.right, r.bottom);
             self.bar_ink = None;
         }
         if side > 0 {
@@ -793,15 +797,15 @@ impl App {
         }
     }
 
-    fn paint_chrome(&mut self, buf: &Surface, w: i32) {
-        let c = Canvas::new(&buf);
+    fn paint_chrome(&mut self, buf: &Surface, w: i32, window_h: i32) {
         let k = self.col();
         let dpi = self.dpi;
         let s = move |v: i32| v * dpi / 96;
         let h = self.chrome_h();
         let (ga, gb) = self.grad();
         let ac = self.ac();
-        let base = self.paint_bar_background(&c, rect(0, 0, w, h));
+        let base = self.paint_top_background(buf, h, window_h);
+        let c = Canvas::new(buf);
         let field_ink = k;
         let k = self.col();
 
@@ -1022,7 +1026,26 @@ impl App {
             self.paint_dl_pill(&c, rect(w - tail - pw, y + s(1), pw - s(8), s(32)));
         }
         if self.tool(METER) {
-            self.paint_meter(&c, rect(w - tail, y + s(1), s(98), s(32)));
+            let mr = rect(w - tail, y + s(1), s(98), s(32));
+            self.paint_meter(&c, mr);
+            if self.hover == Some(Hit::Meter) && self.pop.is_none() {
+                let (hot_n, sleep_n, prot_n) = self.resource_counts();
+                let tip = format!(
+                    "WebEco: {} · {} · {} HOT / {} ngủ / {} bảo vệ · Commit {} MB",
+                    self.eco_label(),
+                    self.tier_label(),
+                    hot_n,
+                    sleep_n,
+                    prot_n,
+                    self.commit_total()
+                );
+                let tw = (c.text_width(&tip, &self.fonts.small) + s(20)).min(w - s(24));
+                let tx = (mr.right - tw).clamp(s(12), (w - tw - s(12)).max(s(12)));
+                let tr_rect = rect(tx, mr.bottom + s(3), tw, s(24));
+                c.round(&inset(&tr_rect, -1), s(9), op(k.hover));
+                c.round(&tr_rect, s(8), op(k.field));
+                c.text(&tip, &tr_rect, &self.fonts.small, k.text, CENTER);
+            }
         }
         let (tools, count) = self.extra_tools(w);
         for (n, i) in tools.into_iter().take(count).enumerate() {
@@ -1174,7 +1197,8 @@ impl App {
                     _ => "",
                 };
                 if g.is_empty() {
-                    c.logo(x - s(1), iy - s(1), s(18));
+                    let pad = if self.private { 2 } else { 1 };
+                    c.logo(x - s(pad), iy - s(pad), s(16 + 2 * pad));
                 } else {
                     c.text(g, &ir, &self.fonts.icon, ac, CENTER);
                 }
@@ -1286,6 +1310,17 @@ impl App {
         self.set.wallpaper.clone()
     }
 
+    /// Keep the full-window crop, but only rasterize the rows the caller will display.
+    fn file_wall(&self, key: &str, dc: HDC, w: i32, h: i32, rows: i32) -> Option<Surface> {
+        let image = Image::from_file(&self.dir.join(key.strip_prefix("file:")?))?;
+        let sf = Surface::new(dc, w, rows);
+        let c = Canvas::hq(sf.dc);
+        c.cover(&image, w, h);
+        c.round(&rect(-9, -9, w + 18, h + 18), 1, 0x4d000000);
+        drop(c);
+        Some(sf)
+    }
+
     /// Prepare the wallpaper bitmap. Built-in themes are painted on another thread so that the interface does not
     /// stutter.
     pub(super) fn prepare_wall(&mut self, dc: HDC, w: i32, h: i32) {
@@ -1293,12 +1328,7 @@ impl App {
         if self.wall.as_ref().is_some_and(|(k, s)| *k == key && s.w == w && s.h == h) {
             return;
         }
-        if let Some(i) = key.strip_prefix("file:").and_then(|n| Image::from_file(&self.dir.join(n))) {
-            let sf = Surface::new(dc, w, h);
-            let c = Canvas::hq(sf.dc);
-            c.cover(&i, w, h);
-            c.round(&rect(-9, -9, w + 18, h + 18), 1, 0x4d000000); // darken it so that text stays readable
-            drop(c);
+        if let Some(sf) = self.file_wall(&key, dc, w, h, h) {
             self.wall = Some((key, sf));
         } else if self.painting.is_none() {
             let mut p = key.strip_prefix("tema:").unwrap_or("0").split('|').map(|n| n.parse::<usize>().unwrap_or(0));
@@ -1320,20 +1350,27 @@ impl App {
         }
     }
 
-    fn paint_home(&mut self, buf: &Surface) {
+    fn paint_home(&mut self, buf: &Surface, offset: i32, full_width: i32) {
         let (w, h) = (self.content.right.max(1), (self.content.bottom - self.content.top).max(1));
         let top = self.content.top;
         let (plain, k) = (self.plain_wall(), self.col());
+        // A transparent toolbar shares the wallpaper's crop. Only the
+        // background extends above the content; home controls stay put.
+        let (x, y, ww, wh) = if self.set.bar_style.transparency > 0 {
+            (-offset, 0, full_width, buf.h)
+        } else {
+            (0, top, w, h)
+        };
         if plain {
             self.wall = None;
         } else {
-            self.prepare_wall(buf.dc, w, h);
+            self.prepare_wall(buf.dc, ww, wh);
         }
         let c = Canvas::new(&buf);
         match &self.wall {
             _ if plain => c.fill(&self.content, k.page),
-            Some((_, sf)) if sf.w == w && sf.h == h => sf.copy_to(buf.dc, 0, top),
-            Some((_, sf)) => sf.stretch_to(buf.dc, 0, top, w, h),
+            Some((_, sf)) if sf.w == ww && sf.h == wh => sf.copy_to(buf.dc, x, y),
+            Some((_, sf)) => sf.stretch_to(buf.dc, x, y, ww, wh),
             None => c.fill(&self.content, 0x120a1c),
         }
         let dpi = self.dpi;
@@ -1434,18 +1471,22 @@ impl App {
             self.hits.push((r, hit));
         }
 
-        if !self.part(CHIPS) {
+        if !self.part(CHIPS) && !self.private {
             return;
         }
         // the row of buttons at the bottom
         let by = top + h - s(52);
         let mut x = s(16);
         let count = engine::BLOCK_COUNT.get();
-        let mut chips: Vec<(&str, String, Hit)> = vec![("\u{ECAD}", tr("Tab Bara").into(), Hit::Burn)];
-        if count > 0 {
-            chips.push(("\u{EA18}", trf("{} iklan dan pelacak diblokir", &[&count]), Hit::Shield));
+        let mut chips: Vec<(&str, String, Hit)> = Vec::new();
+        if self.part(CHIPS) {
+            chips.push(("\u{ECAD}", tr("Tab Bara").into(), Hit::Burn));
+            if count > 0 {
+                chips.push(("\u{EA18}", trf("{} iklan dan pelacak diblokir", &[&count]), Hit::Shield));
+            }
         }
-        chips.push(("\u{E790}", tr("Wallpaper").into(), Hit::Wall));
+        let label = if self.private { "Wallpaper privat" } else { "Wallpaper" };
+        chips.push(("\u{E790}", tr(label).into(), Hit::Wall));
         for (g, text, hit) in chips {
             let tw = c.text_width(&text, &self.fonts.semi);
             let cw = tw + s(54);
@@ -1693,8 +1734,15 @@ impl App {
             LOOK => {
                 self.group(f, "Tema");
                 self.set_themes(c, f);
-                self.group(f, "Wallpaper");
+                self.group(f, if self.private { "Wallpaper privat" } else { "Wallpaper" });
                 self.set_walls(c, buf, f);
+                if self.private {
+                    if self.private_wall_override {
+                        self.set_button(c, f, "Wallpaper privat", "Hanya disimpan di perangkat ini", "Ikuti jendela biasa", 20, false);
+                    } else {
+                        self.set_note(c, f, "Ikuti jendela biasa", "Hanya disimpan di perangkat ini");
+                    }
+                }
                 self.set_toggle(c, f, "Kawah Hidup", "Lava di wallpaper Kawah membesar saat memori naik, langitnya ikut jam", 3);
                 self.group(f, "Jendela");
                 self.set_pick(c, f, "Mode warna", "Otomatis mengikuti Windows. AMOLED memakai hitam pekat", &["Otomatis", "Gelap", "Terang", "AMOLED"], self.set.mode.min(3) as usize, MODE);
@@ -1773,7 +1821,7 @@ impl App {
                     c.text(&format!("{total} MB"), &rect(tx, y + s(6), tw, s(40)), &self.fonts.head, k.text, LEFT);
                     let asleep = self.tabs.iter().filter(|t| t.view.as_ref().is_some_and(|v| v.suspended)).count();
                     let unloaded = self.tabs.iter().filter(|t| t.page == Page::Web && t.view.is_none()).count();
-                    let own = self.mem.first().map_or(0.0, |m| m.1 as f64 / 1048576.0);
+                    let own = self.mem.first().map_or(0.0, |m| m.priv_ws as f64 / 1048576.0);
                     c.text(&trf("Aplikasi HYUN {} MB, sisanya mesin web", &[&format!("{own:.1}")]), &rect(tx, y + s(48), tw, s(22)), &self.fonts.ui, k.dim, LEFT);
                     c.text(&trf("{} tab tidur  ·  {} tab belum dimuat", &[&asleep, &unloaded]), &rect(tx, y + s(70), tw, s(22)), &self.fonts.ui, k.dim, LEFT);
                     self.pill(c, rect(right - bw, y + s(31), bw, s(38)), "\u{E950}", "Rincian", Hit::Set(BUTTON, 2), false);
@@ -1781,7 +1829,10 @@ impl App {
                 let sel = LIMITS.iter().position(|v| *v == self.set.mem_limit).unwrap_or(2);
                 self.set_pick(c, f, "Batas memori", "Lewat batas, tab lain langsung ditidurkan", &["Mati", "500 MB", "800 MB", "1.5 GB"], sel, LIMIT);
                 self.set_toggle(c, f, "Hemat RAM semua situs", "Kurangi memori setelah halaman dimuat, termasuk YouTube", 20);
-                if !self.set.web_eco {
+                if self.set.web_eco {
+                    let sel = ECO_MODES.iter().position(|m| *m == self.set.eco_mode).unwrap_or(1);
+                    self.set_pick(c, f, "Mode WebEco", "Seimbangkan respons, RAM, dan baterai", &["Performa", "Seimbang", "Hemat Ekstrem"], sel, ECO_MODE);
+                } else {
                     self.set_toggle(c, f, "Hemat RAM YouTube", "Kurangi memori saat menonton tanpa mengubah kualitas video", 19);
                 }
                 self.set_toggle(c, f, "Kurangi penulisan ke SSD", "Cache web hanya di memori. Halaman yang pernah dibuka bisa dimuat lebih lama", 6);
@@ -1844,6 +1895,10 @@ impl App {
                     self.set_button(c, f, "Impor kata sandi", "Berkas CSV hasil ekspor dari browser atau pengelola kata sandi lain", "Impor", 15, false);
                 }
                 self.set_button(c, f, "Ekspor bookmark", "Berkas HTML yang bisa dibuka browser lain", "Ekspor", 10, false);
+                if !self.private {
+                    self.set_button(c, f, "Cadangkan profil", "Pengaturan, bookmark, perisai situs, dan zoom (tanpa cookie atau sandi)", "Cadangkan", 21, false);
+                    self.set_button(c, f, "Pulihkan profil", "Muat ulang profil dari berkas cadangan JSON terverifikasi SHA-256", "Pulihkan", 22, false);
+                }
                 let dir = self.dir.display().to_string();
                 self.set_button(c, f, "Folder data", &dir, "Buka folder", 3, false);
             }
@@ -1859,7 +1914,7 @@ impl App {
                     c.text(&e, &rect(f.x + s(108), y + s(66), f.w - s(108), s(24)), &self.fonts.ui, k.dim, LEFT);
                 }
                 if crate::store::package().is_none() {
-                    self.set_toggle(c, f, "Beri tahu versi baru", "Madify menanyakan rilis terbaru ke GitHub", 4);
+                    self.set_toggle(c, f, "Beri tahu versi baru", "HYUN memeriksa rilis terbaru dengan verifikasi SHA-256", 4);
                 }
                 self.set_button(c, f, "Putar ulang sambutan", "Animasi pembuka dan pilihan awal", "Putar", 6, false);
             }
@@ -2279,6 +2334,7 @@ impl App {
                 (self.set.side_shut, self.set.side_slim) = (i == 0, i == 2);
                 self.side_show(false);
             }
+            ECO_MODE => self.set.eco_mode = ECO_MODES[i.min(2)],
             LIMIT => self.set.mem_limit = LIMITS[i.min(3)],
             BURN => self.set.burn_min = BURNS[i.min(3)],
             LANG => {
@@ -2370,8 +2426,11 @@ impl App {
                 }
                 14 => self.modals.push(Modal::DownloadDir),
                 10 => self.modals.push(Modal::ExportMarks),
+                21 if !self.private => self.modals.push(Modal::BackupProfile),
+                22 if !self.private => self.modals.push(Modal::RestoreProfile),
                 18 => self.walls_all = !self.walls_all,
                 19 => self.modals.push(Modal::PickImage),
+                20 if self.private => self.handle(Ev::UseRegularWallpaper),
                 17 => {
                     self.set.keys.clear();
                     keys::set(&[]);
@@ -2419,29 +2478,51 @@ impl App {
             Page::History => ("\u{E81C}", trf("{} kunjungan tersimpan di komputer ini", &[&n])),
             Page::Bookmarks if self.open_dir().is_empty() => ("\u{E735}", trf("{} situs tersimpan", &[&self.marks.len()])),
             Page::Bookmarks => ("\u{E8B7}", trf("{} situs tersimpan", &[&(n - 1)])),
-            _ => ("\u{E950}", trf("Total {} MB  ·  diperbarui otomatis", &[&self.mem_total()])),
+            _ => {
+                let pwr = if self.sys_health.on_battery { "Pin" } else { "Nguồn AC" };
+                (
+                    "\u{E950}",
+                    format!(
+                        "RAM {} MB · Commit {} MB · Hệ thống {}% ({} MB trống) · WebEco: {} · {} · {}",
+                        self.mem_total(),
+                        self.commit_total(),
+                        self.sys_health.mem_load_pct,
+                        self.sys_health.avail_ram_mb,
+                        self.eco_label(),
+                        self.tier_label(),
+                        pwr
+                    ),
+                )
+            }
         };
         let head = match page {
             Page::Bookmarks if !finding && !self.open_dir().is_empty() => self.open_dir().to_string(),
+            Page::Memory => "HYUN Resource Manager".to_string(),
             _ => tr(page.info().map_or("", |p| p.2)).to_string(),
         };
         let button = match page {
             Page::History if n > 0 => tr("Hapus semua"),
             Page::Bookmarks => tr("Tambah"),
+            Page::Memory => "Thu hồi tab nền",
             _ => "",
         };
         let bw = if button.is_empty() { 0 } else { c.text_width(button, &self.fonts.semi) + s(62) };
-        self.hero(&c, hero, &head, &sub, bw);
+        let eco_bw = if page == Page::Memory { c.text_width(self.eco_label(), &self.fonts.semi) + s(54) } else { 0 };
+        self.hero(&c, hero, &head, &sub, bw + if eco_bw > 0 { eco_bw + s(10) } else { 0 });
         if page == Page::History && n > 0 {
             self.pill(&c, rect(hero.right - s(20) - bw, y0 + s(25), bw, s(38)), "\u{E74D}", "Hapus semua", Hit::ClearHistory, false);
         } else if page == Page::Bookmarks {
             self.pill(&c, rect(hero.right - s(20) - bw, y0 + s(25), bw, s(38)), "\u{E710}", "Tambah", Hit::AddMark, false);
+        } else if page == Page::Memory {
+            self.pill(&c, rect(hero.right - s(20) - bw, y0 + s(25), bw, s(38)), "\u{E708}", button, Hit::DouseBtn, false);
+            self.pill(&c, rect(hero.right - s(30) - bw - eco_bw, y0 + s(25), eco_bw, s(38)), "\u{ECAD}", self.eco_label(), Hit::EcoCycle, false);
         }
         let y1 = y0 + s(100);
         if n == 0 {
             let m = if page == Page::History { tr("Belum ada riwayat") } else if finding { tr("Tidak ada bookmark dengan judul atau alamat itu") } else { tr("Belum ada bookmark. Klik bintang di kotak alamat untuk menambah.") };
             self.empty(&c, rect(x, y1, w, s(160)), glyph, m);
         }
+        let mut missing = Vec::new();
         let first = ((area.top - y1) / rh).max(0) as usize;
         for i in first..n {
             let y = y1 + i as i32 * rh;
@@ -2451,28 +2532,74 @@ impl App {
             let (title, sub, right, del) = self.row(i, &marks);
             let r = rect(x, y, w, rh - s(8));
             let g = self.glow(Hit::Row(i)).max(self.glow(Hit::RowDel(i)));
-            self.card(&c, &r, if page == Page::Memory { 0.0 } else { g });
-            if page != Page::Memory {
+            let is_tab_row = page == Page::Memory && i < self.tabs.len();
+            self.card(&c, &r, if page == Page::Memory && !is_tab_row { 0.0 } else { g });
+            if page != Page::Memory || is_tab_row {
                 self.hits.push((r, Hit::Row(i)));
             }
             let cy = (r.top + r.bottom) / 2;
             let mut end = r.right - s(16);
             let mut l = x + s(18);
             if page == Page::Memory {
-                self.chip(&c, l, cy, s(34), if i == 0 { "\u{ECAD}" } else { "\u{E950}" });
-                l += s(48);
-                let max = self.mem.iter().map(|m| m.1).max().unwrap_or(1).max(1);
-                let full = s(240).min(w / 3);
-                let bar = rect(end - s(84) - full, cy - s(4), full, s(8));
-                c.round(&bar, s(4), op(k.hover));
-                let bw = (full as u64 * self.mem[i].1 / max) as i32;
-                c.round2(&rect(bar.left, bar.top, bw.max(s(8)), s(8)), s(4), ga, gb);
-                c.text(&right, &rect(end - s(78), r.top, s(78), r.bottom - r.top), &self.fonts.semi, k.text, RIGHT);
-                end = bar.left - s(12);
+                let max = self.mem.iter().map(|m| m.priv_ws).max().unwrap_or(1).max(1);
+                if is_tab_row {
+                    let t = &self.tabs[i];
+                    let logo = (t.page == Page::Web && t.icon.is_none()).then(|| self.logo(host_of(&t.url))).flatten();
+                    let img = if t.page == Page::Web { t.icon.as_ref().or(logo.as_ref()) } else { None };
+                    self.badge(&c, &t.url, t.label(), l, cy - s(13), s(26), img);
+                    l += s(42);
+                    if del {
+                        let d = rect(end - s(32), cy - s(16), s(32), s(32));
+                        let v = self.glow(Hit::RowDel(i));
+                        if v > 0.0 {
+                            c.round(&d, s(10), ((v * 255.0) as u32) << 24 | k.hover);
+                        }
+                        let asleep = self.tabs[i].view.as_ref().is_some_and(|v| v.suspended);
+                        c.text(if asleep { "\u{E768}" } else { "\u{E708}" }, &d, &self.fonts.icon, lerp(k.dim, k.text, v), CENTER);
+                        self.hits.push((d, Hit::RowDel(i)));
+                        end -= s(40);
+                    }
+                    let (ws, _, _) = self.tab_mem_info(i);
+                    let (tag, col) = self.tab_resource_tag(i);
+                    let full = s(120).min(w / 5);
+                    let bar = rect(end - s(76) - full, cy - s(4), full, s(8));
+                    c.round(&bar, s(4), op(k.hover));
+                    let bw = (full as u64 * ws / max) as i32;
+                    if ws > 0 {
+                        c.round2(&rect(bar.left, bar.top, bw.max(s(6)), s(8)), s(4), ga, gb);
+                    }
+                    c.text(&right, &rect(end - s(72), r.top, s(72), r.bottom - r.top), &self.fonts.semi, k.text, RIGHT);
+                    end = bar.left - s(10);
+                    let tw = c.text_width(&tag, &self.fonts.small) + s(16);
+                    let badge_r = rect(end - tw, cy - s(11), tw, s(22));
+                    c.round(&badge_r, s(11), 0x26 << 24 | (col & 0xffffff));
+                    c.text(&tag, &badge_r, &self.fonts.small, col, CENTER);
+                    end = badge_r.left - s(10);
+                } else {
+                    let pi = i - self.tabs.len();
+                    self.chip(&c, l, cy, s(34), if pi == 0 { "\u{ECAD}" } else { "\u{E950}" });
+                    l += s(48);
+                    let full = s(220).min(w / 3);
+                    let bar = rect(end - s(84) - full, cy - s(4), full, s(8));
+                    c.round(&bar, s(4), op(k.hover));
+                    let bw = (full as u64 * self.mem[pi].priv_ws / max) as i32;
+                    c.round2(&rect(bar.left, bar.top, bw.max(s(8)), s(8)), s(4), ga, gb);
+                    c.text(&right, &rect(end - s(78), r.top, s(78), r.bottom - r.top), &self.fonts.semi, k.text, RIGHT);
+                    end = bar.left - s(12);
+                }
             } else {
                 match marks.get(i) {
                     Some(e) => self.mark_badge(&c, *e, l, cy - s(13), s(26)),
-                    None => self.badge(&c, &sub, &title, l, cy - s(13), s(26), self.logo(host_of(&sub)).as_ref()),
+                    None => {
+                        let host = host_of(&sub);
+                        let image = self.logo(host);
+                        if page == Page::History && image.is_none() && !self.private && !self.history_icons_busy
+                            && !host.is_empty() && missing.len() < 32 && !missing.iter().any(|h| h == host)
+                            && self.history_checked.get(host).is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                            missing.push(host.to_owned());
+                        }
+                        self.badge(&c, &sub, &title, l, cy - s(13), s(26), image.as_ref());
+                    }
                 }
                 l += s(42);
                 if del {
@@ -2501,6 +2628,7 @@ impl App {
                 c.text(&sub, &RECT { left: l, top: cy, right: end, bottom: cy + s(20) }, &self.fonts.small, k.dim, LEFT);
             }
         }
+        self.load_history_icons(missing);
         if pin > 0 {
             self.paint_seek(&c, from);
         }
@@ -2595,15 +2723,21 @@ impl App {
                 }
                 Modal::Meter => {
                     let n = self.sleepable();
+                    let (hot_n, sleep_n, prot_n) = self.resource_counts();
                     let limit = if self.set.mem_limit == 0 { tr("tanpa batas").to_string() } else { trf("batas {} MB", &[&self.set.mem_limit]) };
                     let v = vec![
-                        item("", &trf("{} MB terpakai, {}", &[&self.mem_total(), &limit]), "", None),
+                        item("", &format!("RAM {} MB · Commit {} MB ({limit})", self.mem_total(), self.commit_total()), "", None),
+                        item("", &format!("WebEco: {} · {} · {hot_n} HOT / {sleep_n} ngủ / {prot_n} bảo vệ", self.eco_label(), self.tier_label()), "", None),
+                        sep(),
+                        Item { on: self.set.web_eco && self.set.eco_mode == crate::sysmem::EcoMode::Performance, ..item("\u{E945}", "WebEco: Performa", "", Some(Ev::EcoMode(crate::sysmem::EcoMode::Performance))) },
+                        Item { on: self.set.web_eco && self.set.eco_mode == crate::sysmem::EcoMode::Balanced, ..item("\u{ECAD}", "WebEco: Seimbang", "", Some(Ev::EcoMode(crate::sysmem::EcoMode::Balanced))) },
+                        Item { on: self.set.web_eco && self.set.eco_mode == crate::sysmem::EcoMode::Extreme, ..item("\u{E708}", "WebEco: Hemat Ekstrem", "", Some(Ev::EcoMode(crate::sysmem::EcoMode::Extreme))) },
                         sep(),
                         item("\u{E708}", &if n > 0 { trf("Padamkan {} tab lain", &[&n]) } else { "Padamkan tab lain".into() }, "", Some(Ev::Douse)),
-                        cmd("\u{E950}", "Rincian memori", "", Cmd::Memory),
+                        cmd("\u{E950}", "HYUN Resource Manager", "", Cmd::Memory),
                         item("\u{E713}", "Atur batas memori", "", Some(Ev::Section(SPEED))),
                     ];
-                    self.open_menu(v, 280, 2, Some(Hit::Meter));
+                    self.open_menu(v, 330, 2, Some(Hit::Meter));
                 }
                 Modal::PageMenu(id, m) => {
                     let v = self.page_menu(id, m.ask, m.items, m.at, &m.link, &m.text);
@@ -2746,7 +2880,8 @@ impl App {
                     self.open_ask(trf("Hapus folder {} beserta {} bookmark di dalamnya? Tindakan ini tidak bisa dibatalkan.", &[&f, &n]), "Hapus", Some(Ev::FolderDel(f)), true)
                 }
                 Modal::WallMenu => {
-                    let cur = self.set.wallpaper.clone();
+                    let inherited = self.private && !self.private_wall_override;
+                    let cur = if inherited { String::new() } else { self.set.wallpaper.clone() };
                     let mut v: Vec<Item> = scene::NAMES
                         .iter()
                         .enumerate()
@@ -2759,7 +2894,11 @@ impl App {
                     v.push(sep());
                     v.push(Item { look: Look::Row, glyph: "\u{E8B9}", text: tr("Pilih gambar sendiri").into(), key: String::new(), on: cur.starts_with("file:"), ev: Some(Ev::PickImage) });
                     v.push(item("\u{E713}", "Pengaturan tampilan", "", Some(Ev::Section(LOOK))));
-                    self.open_menu(v, 250, 5, Some(Hit::Wall));
+                    if self.private {
+                        v.insert(0, Item { look: Look::Row, glyph: "\u{E80F}", text: tr("Ikuti jendela biasa").into(),
+                            key: String::new(), on: inherited, ev: Some(Ev::UseRegularWallpaper) });
+                    }
+                    self.open_menu(v, if self.private { 292 } else { 250 }, 5, Some(Hit::Wall));
                 }
                 Modal::ImportMenu => {
                     let mut v: Vec<Item> = crate::shell::sources().into_iter().map(|(n, f)| item("\u{E734}", &n, "", Some(Ev::Import(f)))).collect();

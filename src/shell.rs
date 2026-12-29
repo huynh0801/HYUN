@@ -201,14 +201,43 @@ fn fox_marks(file: &Path) -> Option<Vec<Bookmark>> {
     Some(out)
 }
 
-/// The result of `sql` as text, `n` columns per row. SQLite is the one built into Windows, so that Madify does not
-/// have to bring its own library.
+/// The WebView can keep an exclusive SQLite lock even between writes. Use a
+/// short-lived, read-only connection for best-effort icon lookups only. Skip
+/// active rollback journals and discard the result if the file changed.
+pub(crate) fn favicon_rows(file: &Path, sql: &str, n: i32) -> Option<Vec<Vec<String>>> {
+    let stamp = || {
+        let journal = file.with_file_name("Favicons-journal");
+        if std::fs::metadata(journal).is_ok_and(|m| m.len() > 0) { return None; }
+        let m = std::fs::metadata(file).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    };
+    let before = stamp()?;
+    let path = std::path::absolute(file).ok()?.to_str()?.replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    if path.as_bytes().get(1..3) != Some(b":/") { return None; }
+    let escaped = path.replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+    let uri = format!("file:///{escaped}?mode=ro&immutable=1");
+    let result = unsafe { sqlite_rows(Path::new(&uri), sql, n, 1 | 0x40) }; // READONLY | URI
+    if stamp()? != before { return None; }
+    result
+}
+
 unsafe fn rows(file: &Path, sql: &str, n: i32) -> Option<Vec<Vec<String>>> {
+    sqlite_rows(file, sql, n, 2) // read-write for writable copies with a WAL
+}
+
+/// Read text rows with the system SQLite library.
+unsafe fn sqlite_rows(file: &Path, sql: &str, n: i32, flags: i32) -> Option<Vec<Vec<String>>> {
     use std::ffi::{c_char, c_int, c_void, CString};
     use windows::core::s;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     type Db = *mut c_void;
     let lib = LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+    struct Library(windows::Win32::Foundation::HMODULE);
+    impl Drop for Library {
+        fn drop(&mut self) { let _ = unsafe { windows::Win32::Foundation::FreeLibrary(self.0) }; }
+    }
+    let _library = Library(lib);
     macro_rules! get {
         ($n:literal, $t:ty) => {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(GetProcAddress(lib, s!($n))?)
@@ -226,8 +255,7 @@ unsafe fn rows(file: &Path, sql: &str, n: i32) -> Option<Vec<Vec<String>>> {
     let sql = CString::new(sql).ok()?;
     let (mut db, mut q) = (std::ptr::null_mut(), std::ptr::null_mut());
     let mut out = None;
-    // Read-write, because the `-wal` file can only be merged when the copy is writable.
-    if open(path.as_ptr(), &mut db, 2, std::ptr::null()) == 0 && prepare(db, sql.as_ptr(), -1, &mut q, std::ptr::null_mut()) == 0 {
+    if open(path.as_ptr(), &mut db, flags, std::ptr::null()) == 0 && prepare(db, sql.as_ptr(), -1, &mut q, std::ptr::null_mut()) == 0 {
         let col = |i| {
             let p = text(q, i);
             if p.is_null() { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(p, size(q, i).max(0) as usize)).into_owned() }

@@ -46,6 +46,9 @@ Selamat malam|Good evening|Buenas noches|晚上好|مساء الخير|Chào bu�
 Cari di web atau ketik alamat|Search the web or type an address|Busca en la web o escribe una dirección|搜索网络或输入网址|ابحث في الويب أو اكتب عنوانًا|Tìm kiếm trên web hoặc nhập địa chỉ|Введите запрос или адрес
 {} iklan dan pelacak diblokir|{} ads and trackers blocked|{} anuncios y rastreadores bloqueados|已拦截 {} 个广告和跟踪器|تم حظر {} من الإعلانات وأدوات التتبع|Đã chặn {} quảng cáo và trình theo dõi|Заблокировано рекламных элементов и трекеров: {}
 Wallpaper|Wallpaper|Fondo|壁纸|الخلفية|Hình nền|Обои
+Wallpaper privat|Private wallpaper|Fondo privado|隐私窗口壁纸|خلفية خاصة|Hình nền ẩn danh|Приватные обои
+Ikuti jendela biasa|Use regular wallpaper|Usar fondo normal|使用常规窗口壁纸|استخدام خلفية النافذة العادية|Dùng nền cửa sổ thường|Как в обычном окне
+Hanya disimpan di perangkat ini|Saved only on this device|Solo se guarda en este dispositivo|仅保存在此设备上|تُحفظ على هذا الجهاز فقط|Lựa chọn riêng chỉ lưu trên máy này|Сохраняется только на этом устройстве
 Wallpaper home page|Home page wallpaper|Fondo de la página de inicio|主页壁纸|خلفية الصفحة الرئيسية|Hình nền trang chủ|Обои домашней страницы
 Otomatis|Automatic|Automático|自动|تلقائي|Tự động|Авто
 Gelap|Dark|Oscuro|深色|داكن|Tối|Тёмная
@@ -381,6 +384,10 @@ Ekspor|Export|Exportar|导出|تصدير|Xuất|Экспортировать
 Bookmark gagal disimpan ke berkas.|The bookmarks could not be saved to the file.|No se pudieron guardar los marcadores en el archivo.|无法将书签保存到文件。|تعذر حفظ الإشارات المرجعية في الملف.|Không thể lưu dấu trang vào tệp.|Закладки не удалось сохранить в файл.
 Hemat RAM semua situs|Memory saver for all sites|Ahorrar RAM en todos los sitios|为所有网站节省内存|توفير الذاكرة لجميع المواقع|Tiết kiệm RAM cho mọi trang web|Экономия памяти на всех сайтах
 Kurangi memori setelah halaman dimuat, termasuk YouTube|Reduce memory after pages load, including YouTube|Reducir la memoria tras la carga, incluido YouTube|页面加载后减少内存使用，包括 YouTube|تقليل الذاكرة بعد تحميل الصفحات بما فيها YouTube|Giảm RAM khi trang tải xong và bạn ngừng thao tác, kể cả trên YouTube|Снижать расход памяти после загрузки страниц, включая YouTube
+Mode WebEco|WebEco mode|Modo WebEco|WebEco 模式|وضع WebEco|Chế độ WebEco|Режим WebEco
+Seimbangkan respons, RAM, dan baterai|Balance speed, memory, and battery|Equilibra respuesta, RAM y batería|平衡响应速度、内存与续航|موازنة السرعة والذاكرة والبطارية|Cân bằng tốc độ, RAM và pin|Баланс скорости, памяти и батареи
+Seimbang|Balanced|Equilibrado|平衡|متوازن|Cân bằng|Сбалансированный
+Hemat Ekstrem|Extreme Saver|Ahorro extremo|极限省内存|توفير فائق|Tiết kiệm tối đa|Макс. экономия
 Hemat RAM YouTube|YouTube memory saver|Ahorro de memoria en YouTube|YouTube 内存节省|توفير ذاكرة YouTube|Tiết kiệm RAM YouTube|Экономия памяти YouTube
 Kurangi memori saat menonton tanpa mengubah kualitas video|Use less memory while watching without changing video quality|Reduce la memoria sin cambiar la calidad del vídeo|观看时减少内存占用，不改变视频画质|تقليل استهلاك الذاكرة دون تغيير جودة الفيديو|Giảm bộ nhớ khi xem, giữ nguyên cài đặt chất lượng video|Снижать расход памяти, не меняя качество видео
 Kurangi penulisan ke SSD|Reduce SSD writes|Reducir escrituras en el SSD|减少 SSD 写入|تقليل الكتابة على SSD|Giảm ghi vào SSD|Меньше записывать на SSD
@@ -571,8 +578,8 @@ Warna bilah|Bar color|Color de la barra|工具栏颜色|لون الشريط|Màu
 Kode HEX, misalnya #FFB7CD|HEX code, e.g. #FFB7CD|Código HEX, p. ej. #FFB7CD|十六进制颜色，例如 #FFB7CD|رمز HEX مثل ‎#FFB7CD|Mã HEX, ví dụ #FFB7CD|Код HEX, например #FFB7CD
 Masukkan 3 atau 6 digit HEX|Enter 3 or 6 hexadecimal digits.|Introduce 3 o 6 dígitos hexadecimales.|请输入 3 或 6 位十六进制数。|أدخل 3 أو 6 أرقام سداسية عشرية.|Nhập 3 hoặc 6 ký tự HEX từ 0–9 và A–F.|Введите 3 или 6 шестнадцатеричных цифр.
 Transparansi bilah|Bar transparency|Transparencia de la barra|工具栏透明度|شفافية الشريط|Độ trong suốt|Прозрачность панели
-Warna tema di balik bilah|0% selected color · 100% theme only|0% color elegido · 100% solo tema|0% 显示所选颜色，100% 仅显示主题|٠٪ اللون المختار · ١٠٠٪ السمة فقط|0% hiện màu đã chọn · 100% chỉ hiện chủ đề|0% — выбранный цвет · 100% — только тема
-Warna disembunyikan. Pilih warna untuk menampilkannya.|Color hidden. Pick a color to show it.|Color oculto. Elige un color para verlo.|颜色已隐藏，选择颜色即可显示。|اللون مخفي. اختر لونًا لإظهاره.|Màu đang ẩn. Chọn màu để hiện lại.|Цвет скрыт. Выберите цвет, чтобы показать его.
+Wallpaper di balik bilah|0% bar color · 100% new tab wallpaper|0% color de barra · 100% fondo de nueva pestaña|0% 栏颜色 · 100% 新标签页壁纸|٠٪ لون الشريط · ١٠٠٪ خلفية علامة التبويب الجديدة|0% màu thanh · 100% hình nền Tab mới|0% цвет панели · 100% фон новой вкладки
+Warna disembunyikan. Pilih warna untuk menampilkannya.|Wallpaper visible. Pick a color to restore the tint.|Fondo visible. Elige un color para restaurar el tono.|显示壁纸，选择颜色恢复着色。|الخلفية ظاهرة. اختر لونًا لاستعادة الصبغة.|Đang hiện hình nền. Chọn màu để tô lại thanh.|Показан фон. Выберите цвет для заливки.
 Sudut bilah|Corner radius|Radio de esquinas|圆角半径|تدوير الزوايا|Độ bo góc|Скругление углов
 Tab dan kotak alamat|Tabs and address bar|Pestañas y barra de direcciones|标签页和地址栏|علامات التبويب وشريط العنوان|Tab và ô địa chỉ|Вкладки и адресная строка
 Lebar maksimum tab|Maximum tab width|Ancho máximo de pestaña|标签页最大宽度|أقصى عرض لعلامة التبويب|Chiều rộng tối đa của tab|Максимальная ширина вкладки
@@ -590,3 +597,14 @@ Izinkan iklan, blokir pop-up|Allow ads, block pop-ups|Permitir anuncios, bloquea
 Nonaktifkan untuk situs ini|Turn off for this site|Desactivar en este sitio|对此网站停用|إيقاف لهذا الموقع|Tắt chặn cho trang này|Выключить для этого сайта
 Aktifkan di pengaturan privasi|Enable in privacy settings|Activar en ajustes de privacidad|在隐私设置中启用|تفعيل في إعدادات الخصوصية|Bật trong cài đặt quyền riêng tư|Включить в настройках приватности
 Gagal mengubah pelindung situs|Could not change site protection|No se pudo cambiar la protección|无法更改网站保护|تعذر تغيير حماية الموقع|Không thể đổi chế độ chặn cho trang này|Не удалось изменить режим защиты
+Cadangkan profil|Back up profile|Respaldar perfil|备份配置文件|نسخ احتياطي للملف الشخصي|Sao lưu hồ sơ|Резервная копия профиля
+Pengaturan, bookmark, perisai situs, dan zoom (tanpa cookie atau sandi)|Settings, bookmarks, site shields, and zoom (no cookies or passwords)|Ajustes, marcadores, escudos y zoom (sin cookies ni contraseñas)|设置、书签、站点护盾和缩放（不含 Cookie 或密码）|الإعدادات والإشارات ودروع المواقع والتكبير (بدون ملفات تعريف الارتباط أو كلمات المرور)|Cài đặt, dấu trang, lá chắn trang và thu phóng (không gồm cookie hay mật khẩu)|Настройки, закладки, щиты и масштаб (без cookie и паролей)
+Cadangkan|Back up|Respaldar|备份|نسخ احتياطي|Sao lưu|Создать копию
+Pulihkan profil|Restore profile|Restaurar perfil|恢复配置文件|استعادة الملف الشخصي|Khôi phục hồ sơ|Восстановить профиль
+Muat ulang profil dari berkas cadangan JSON terverifikasi SHA-256|Reload profile from a SHA-256 verified JSON backup file|Recargar perfil desde copia JSON verificada con SHA-256|从经 SHA-256 验证的 JSON 备份文件恢复配置文件|إعادة تحميل الملف الشخصي من نسخة احتياطية JSON موثقة بـ SHA-256|Nạp lại hồ sơ từ tệp sao lưu JSON có xác minh SHA-256|Загрузить профиль из JSON-копии с проверкой SHA-256
+Pulihkan|Restore|Restaurar|恢复|استعادة|Khôi phục|Восстановить
+Profil dicadangkan ({} bookmark, terverifikasi SHA-256).|Profile backed up ({} bookmarks, SHA-256 verified).|Perfil respaldado ({} marcadores, SHA-256 verificado).|已备份配置文件（{} 个书签，已通过 SHA-256 校验）。|تم نسخ الملف الشخصي احتياطيًا ({} إشارة، موثق بـ SHA-256).|Đã sao lưu hồ sơ ({} dấu trang, có mã kiểm tra SHA-256).|Профиль сохранён ({} закладок, SHA-256 проверен).
+Gagal mencadangkan profil.|Could not back up the profile.|No se pudo respaldar el perfil.|无法备份配置文件。|تعذر نسخ الملف الشخصي احتياطيًا.|Không thể sao lưu hồ sơ.|Не удалось создать копию профиля.
+Profil dipulihkan ({} bookmark, SHA-256 cocok).|Profile restored ({} bookmarks, SHA-256 matched).|Perfil restaurado ({} marcadores, SHA-256 verificado).|已恢复配置文件（{} 个书签，SHA-256 匹配）。|تمت استعادة الملف الشخصي ({} إشارة، تطابق SHA-256).|Đã khôi phục hồ sơ ({} dấu trang, SHA-256 hợp lệ).|Профиль восстановлен ({} закладок, SHA-256 совпал).
+Gagal memulihkan profil.|Could not restore the profile.|No se pudo restaurar el perfil.|无法恢复配置文件。|تعذر استعادة الملف الشخصي.|Không thể khôi phục hồ sơ.|Не удалось восстановить профиль.
+HYUN memeriksa rilis terbaru dengan verifikasi SHA-256|HYUN checks for new releases with SHA-256 verification|HYUN comprueba nuevas versiones con verificación SHA-256|HYUN 检查新版本并进行 SHA-256 校验|يتحقق HYUN من الإصدارات الجديدة مع التحقق من SHA-256|HYUN kiểm tra bản phát hành mới có xác minh SHA-256|HYUN проверяет обновления с проверкой SHA-256

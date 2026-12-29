@@ -43,6 +43,7 @@ pub enum Msg {
     Imported(Option<Vec<crate::store::Bookmark>>, Vec<crate::store::Visit>),
     /// The logo of a site (host name) was just saved.
     Icon(String),
+    HistoryIcons(Vec<(String, Vec<u8>)>),
     Ready(String, Info),
     /// A fresh copy of the developer folder was prepared in `<id>.baru`.
     Fresh(String),

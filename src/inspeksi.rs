@@ -147,14 +147,14 @@ unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i3
 
 /// Initial DevTools settings. The panel theme is only written when Madify's theme changes, so a choice made inside
 /// DevTools is not overwritten. Called before the web engine starts.
-pub fn prepare(root: &Path) {
+pub fn prepare(root: &Path, read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>) {
     let file = root.join("Default").join("Preferences");
     if root.join("lockfile").exists() {
         return; // the engine is still running and will write the same file
     }
     let (dark, bar, _) = COLORS.get();
     let theme = if dark { "dark" } else { "default" };
-    let mut v = match std::fs::read(&file) {
+    let mut v = match read(&file) {
         Ok(b) => match serde_json::from_slice::<serde_json::Value>(&b) {
             Ok(v) if v.is_object() => v,
             _ => return, // do not touch files we do not recognize

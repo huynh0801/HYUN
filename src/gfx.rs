@@ -21,6 +21,17 @@ pub fn cr(rgb: u32) -> COLORREF {
     COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16 & 0xff)
 }
 
+thread_local! {
+    static MARK: std::cell::OnceCell<Option<Image>> = const { std::cell::OnceCell::new() };
+}
+
+/// A private window runs in its own process. Set its mark before the first paint.
+pub fn use_private_mark() {
+    MARK.with(|slot| {
+        slot.get_or_init(|| Image::from_bytes(include_bytes!("../assets/hyun-private-mark.png")));
+    });
+}
+
 pub fn startup() {
     let mut token = 0usize;
     let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
@@ -440,12 +451,18 @@ impl Canvas {
 
     /// Cache the app mark once per UI thread, including in the installer.
     pub fn logo(&self, x: i32, y: i32, size: i32) {
-        thread_local! {
-            static MARK: Option<Image> = Image::from_bytes(include_bytes!("../assets/hyun-mark.png"));
-        }
-        MARK.with(|mark| {
+        MARK.with(|slot| {
+            let mark = slot.get_or_init(|| Image::from_bytes(include_bytes!("../assets/hyun-mark.png")));
             if let Some(img) = mark {
-                self.image(img, &rect(x, y, size, size));
+                let bounds = rect(x, y, size, size);
+                // Preserve fine edges at tab sizes.
+                let mut old = InterpolationModeBilinear;
+                unsafe {
+                    GdipGetInterpolationMode(self.g, &mut old);
+                    GdipSetInterpolationMode(self.g, InterpolationModeHighQualityBilinear);
+                }
+                self.image(img, &bounds);
+                unsafe { GdipSetInterpolationMode(self.g, old) };
             }
         });
     }

@@ -1,8 +1,11 @@
 # Rebuild the Windows icon, notification image and in-app mark from the same master.
+param([switch]$PrivateLogo)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $dir = $PSScriptRoot
-$source = [Drawing.Bitmap]::FromFile("$dir\hyun.png")
+$name = if ($PrivateLogo) { 'hyun-private' } else { 'hyun' }
+$ico = if ($PrivateLogo) { 'hyun-private.ico' } else { 'madify.ico' }
+$source = [Drawing.Bitmap]::FromFile("$dir\$name.png")
 function Get-MarkPng([int]$size) {
   # Use the centered 512px logo region from the original 1024px artwork.
   $tile = [Drawing.Bitmap]::new($size, $size)
@@ -24,9 +27,9 @@ function Get-MarkPng([int]$size) {
 }
 $sizes = 16, 20, 24, 32, 40, 48, 64, 128, 256
 try {
-  [IO.File]::WriteAllBytes("$dir\icon.png", (Get-MarkPng 512))
+  if (!$PrivateLogo) { [IO.File]::WriteAllBytes("$dir\icon.png", (Get-MarkPng 512)) }
   $png = foreach ($s in $sizes) { Get-MarkPng $s }
-  [IO.File]::WriteAllBytes("$dir\hyun-mark.png", $png[$sizes.IndexOf(128)])
+  [IO.File]::WriteAllBytes("$dir\$name-mark.png", $png[$sizes.IndexOf(128)])
 } finally {
   $source.Dispose()
 }
@@ -37,6 +40,6 @@ for ($i = 0; $i -lt $sizes.Count; $i++) {
   $w.Write([uint32]$png[$i].Length); $w.Write([uint32]$at); $at += $png[$i].Length
 }
 $png | ForEach-Object { $w.Write([byte[]]$_) }
-[IO.File]::WriteAllBytes("$dir\madify.ico", $out.ToArray())
+[IO.File]::WriteAllBytes("$dir\$ico", $out.ToArray())
 $w.Dispose()
 $out.Dispose()

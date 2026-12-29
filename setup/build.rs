@@ -1,10 +1,16 @@
+#[path = "src/sha256.rs"]
+mod sha256;
+
 fn main() {
     println!("cargo:rerun-if-changed=../assets/madify.ico");
     println!("cargo:rerun-if-changed=../dist/Madify.exe");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../assets/madify.ico");
     let app = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../dist/Madify.exe");
-    assert!(app.exists(), "dist/Madify.exe is missing: use build.ps1");
+    assert!(app.exists(), "dist/Madify.exe is missing: build madify release and copy to dist/Madify.exe first");
+    let app_bytes = std::fs::read(&app).expect("failed to read dist/Madify.exe");
+    assert!(!app_bytes.is_empty(), "dist/Madify.exe is empty");
+    println!("cargo:rustc-env=HYUN_APP_SHA256={}", sha256::hex(&app_bytes));
     res.append_rc_content(&format!("1 RCDATA \"{}\"", app.display().to_string().replace('\\', "/")));
     res.set("ProductName", "HYUN");
     res.set("FileDescription", "HYUN Setup");

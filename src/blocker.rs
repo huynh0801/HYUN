@@ -11,11 +11,13 @@ pub const ID: &str = "kmdkaccepiamihbeachklbeneiiehebj";
 
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
-/// Unpack the package next to the other data. `true`: its content is new, so the engine has to load it again.
+/// Unpack the full ad blocker package next to the other data.
+/// P0 safety invariant: always loads the complete 13,176-rule EasyList + EasyPrivacy ruleset
+/// before the very first page navigation — never leaves an unprotected first-page gap.
 pub fn prepare(dir: &Path, sites: &crate::shield::Sites, private: bool) -> Option<bool> {
     let (home, new) = (dir.join("pemblokir"), dir.join("pemblokir.baru"));
-    let stamp = format!("site1-{:08x}", PACK.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193)));
-    let fresh = std::fs::read_to_string(home.join("cap")).ok().as_deref() != Some(&stamp);
+    let stamp = env!("HYUN_FILTER_STAMP");
+    let fresh = std::fs::read_to_string(home.join("cap")).ok().as_deref() != Some(stamp);
     if fresh {
         let _ = std::fs::remove_dir_all(&new);
         std::fs::create_dir_all(&new).ok()?;
@@ -29,7 +31,7 @@ pub fn prepare(dir: &Path, sites: &crate::shield::Sites, private: bool) -> Optio
         }
         std::fs::copy(new.join("manifest.json"), new.join("base-manifest.json")).ok()?;
         crate::shield::configure(&new, sites)?;
-        std::fs::write(new.join("cap"), &stamp).ok()?;
+        std::fs::write(new.join("cap"), stamp).ok()?;
         if home.exists() {
             std::fs::remove_dir_all(&home).ok()?;
         }
@@ -117,6 +119,21 @@ pub fn is_ad_page(url: &str, page: &str, asked: bool) -> bool {
     listed(list, &to)
 }
 
+/// Decide whether a user-initiated `NewWindowRequested` navigation should be blocked by the shield.
+/// Blocks empty/`about:blank` popunder staging tabs (unless a sized OAuth/dialog window), known popup
+/// networks (`popups.txt`), full ad/tracker hosts (`hosts.txt` + `store::BLOCKED`), and betting popups.
+pub fn should_block_new_window(to: &str, from: &str, has_size: bool) -> bool {
+    let trimmed = to.trim();
+    if !has_size && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")) {
+        return true;
+    }
+    if is_ad_page(trimmed, from, true) || is_ad_request(trimmed, from) || bet_popup(trimmed, from) {
+        return true;
+    }
+    let (h_to, h_from) = (host_of(trimmed).to_ascii_lowercase(), host_of(from).to_ascii_lowercase());
+    !h_to.is_empty() && !h_from.is_empty() && base(&h_to) != base(&h_from) && crate::store::is_blocked(trimmed)
+}
+
 /// How many of these hosts, asked for by `page`, are ad hosts.
 pub fn count_ads(hosts: &[&str], page: &str) -> u64 {
     let (list, from) = (rules(&HOSTS, "hosts.txt"), base(host_of(page)));
@@ -176,6 +193,24 @@ mod tests {
     }
 
     #[test]
+    fn new_window_blocker_stops_popunders_and_keeps_legit_links() {
+        let site = "https://stream.example/watch";
+        // Blank popunder staging tab without dialog size -> blocked; sized OAuth dialog -> allowed
+        assert!(should_block_new_window("about:blank", site, false));
+        assert!(should_block_new_window("", site, false));
+        assert!(!should_block_new_window("about:blank", site, true));
+        // Known popunder/ad networks in BLOCKED / hosts.txt / bet_popup -> blocked
+        assert!(should_block_new_window("https://trk.adsterra.com/go", site, false));
+        assert!(should_block_new_window("https://go.popads.net/x", site, false));
+        assert!(should_block_new_window("https://ad.doubleclick.net/clk", site, false));
+        assert!(should_block_new_window("https://go.jun88.example/", site, false));
+        // Legitimate cross-site links and sign-in pages -> allowed
+        assert!(!should_block_new_window("https://github.com/huynh0801/HYUN", site, false));
+        assert!(!should_block_new_window("https://accounts.google.com/o/oauth2/auth", site, true));
+        assert!(!should_block_new_window("https://stream.example/next", site, false));
+    }
+
+    #[test]
     fn site_rules() {
         let list = "a.com\t.x§#y\t\nb.a.com\t\t.x\n";
         let s = css_script(list, "b.a.com").unwrap();
@@ -188,11 +223,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("madify-blocker-{}", std::process::id()));
         let empty = crate::shield::Sites::new();
         assert_eq!(prepare(&dir, &empty, false), Some(true));
+        let manifest = dir.join("pemblokir/manifest.json");
+        let first_man = std::fs::read_to_string(&manifest).unwrap();
+        assert!(first_man.contains("\"ads.json\"") && !first_man.contains("ads-core.json"));
+        assert!(!dir.join("pemblokir/staged").exists());
         assert_eq!(prepare(&dir, &empty, false), Some(false));
         let sites = crate::shield::Sites::from([("reader.test".into(), crate::shield::Mode::Popups)]);
         assert_eq!(prepare(&dir, &sites, false), Some(true));
         assert_eq!(prepare(&dir, &sites, false), Some(false));
-        let manifest = dir.join("pemblokir/manifest.json");
         assert!(std::fs::read_to_string(&manifest).unwrap().contains("*://reader.test/*"));
         assert_eq!(prepare(&dir, &empty, false), Some(true));
         assert!(!std::fs::read_to_string(&manifest).unwrap().contains("reader.test"));

@@ -184,6 +184,21 @@ impl App {
                 self.engine_off();
                 continue;
             }
+            if let crx::Msg::HistoryIcons(found) = m {
+                self.history_icons_busy = false;
+                let icons = self.icons.get_mut();
+                for (host, bytes) in found {
+                    // A live tab may have supplied a newer icon while the worker ran.
+                    if let Some(slot @ None) = icons.get_mut(&host) {
+                        if let Some(img) = Image::from_bytes(&bytes) {
+                            *slot = Some(Rc::new(img));
+                            self.history_checked.remove(&host);
+                        }
+                    }
+                }
+                let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+                continue;
+            }
             if let crx::Msg::Icon(host) = m {
                 self.icons.get_mut().remove(&host); // read again when drawn
                 let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
@@ -200,7 +215,7 @@ impl App {
             }
             self.ext_busy = None;
             match m {
-                crx::Msg::EngineOff | crx::Msg::Icon(_) | crx::Msg::Imported(..) => {}
+                crx::Msg::EngineOff | crx::Msg::Icon(_) | crx::Msg::HistoryIcons(_) | crx::Msg::Imported(..) => {}
                 // Already installed: do not overwrite the folder the web engine is using.
                 crx::Msg::Ready(id, _) if self.live_exts().any(|(_, e)| e.id == id) => {
                     crx::discard(&self.dir, &id);

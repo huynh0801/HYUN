@@ -59,8 +59,8 @@ pub fn has_webview() -> bool {
     })
 }
 
-/// An installed Madify: its exe and version. The exe must really exist, not just its registration.
-pub fn installed() -> Option<(PathBuf, String)> {
+/// An installed HYUN/Madify: its exe, version, and whether it is already on the HYUN 1.0+ version epoch.
+pub fn installed() -> Option<(PathBuf, String, bool)> {
     let exe = home().join("Madify.exe");
     if !exe.exists() {
         return None;
@@ -68,16 +68,44 @@ pub fn installed() -> Option<(PathBuf, String)> {
     let (mut b, mut n) = ([0u16; 64], 128u32);
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, w!("DisplayVersion"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) };
     let v = if r.is_ok() { String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1).min(64)]) } else { String::new() };
-    Some((exe, v))
+    let (mut epoch, mut en) = (0u32, 4u32);
+    let er = unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, w!("HyunEpoch"), RRF_RT_REG_DWORD, None, Some(&mut epoch as *mut u32 as _), Some(&mut en)) };
+    let has_epoch = er.is_ok() && epoch >= 1;
+    Some((exe, v, has_epoch))
 }
 
-/// Version order for comparison. An unreadable version counts as the oldest.
-pub fn order(v: &str) -> [u32; 3] {
+/// Compare an installed version against this installer's version.
+/// Performs a one-time migration from legacy pre-1.0 Madify/HYUN Preview builds (`1.2.x` without `HyunEpoch`)
+/// so users upgrading from `1.2.3` to `1.0.0-rc.1` get a direct in-place upgrade, while still preventing
+/// downgrades once on the HYUN 1.0+ epoch.
+pub fn compare_installed(installed_ver: &str, has_hyun_epoch: bool, installer_ver: &str) -> std::cmp::Ordering {
+    let inst = order(installed_ver);
+    let next = order(installer_ver);
+    if !has_hyun_epoch && inst.0[0] == 1 && inst.0[1] == 2 {
+        return std::cmp::Ordering::Less;
+    }
+    inst.cmp(&next)
+}
+
+/// Version order for comparison. Final releases rank above prereleases (`1.0.0 > 1.0.0-rc1`).
+pub fn order(v: &str) -> ([u32; 3], bool, u32) {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
     let mut n = [0; 3];
-    for (o, p) in n.iter_mut().zip(v.split('.')) {
+    for (o, p) in n.iter_mut().zip(core.split('.')) {
         *o = p.parse().unwrap_or(0);
     }
-    n
+    let (is_final, pre_num) = match pre {
+        None => (true, 0),
+        Some(p) => {
+            let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
+            (false, digits.parse().unwrap_or(0))
+        }
+    };
+    (n, is_final, pre_num)
 }
 
 fn link(at: &Path, exe: &Path) -> Win<()> {
@@ -112,18 +140,52 @@ fn free(exe: &Path, wait: Duration) -> bool {
     }
 }
 
-/// Write next to it first and then swap, so that the old exe stays intact when the disk is full.
-fn put(exe: &Path) -> Result<(), String> {
-    let app = app();
-    if app.is_empty() {
+/// Verify embedded RCDATA payload against compile-time SHA-256 before writing anything to disk.
+pub fn verify_embedded() -> Result<(usize, String), String> {
+    let bytes = app();
+    if bytes.is_empty() {
+        return Err("Embedded Madify.exe payload is missing".into());
+    }
+    let got = crate::sha256::hex(bytes);
+    let expected = env!("HYUN_APP_SHA256");
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err(format!("Installer integrity mismatch (expected {expected}, got {got})"));
+    }
+    Ok((bytes.len(), got))
+}
+
+/// Write payload bytes to `.new`, verify on-disk SHA-256, and atomically rename into `exe`.
+fn put_verified(exe: &Path, bytes: &[u8], expected_sha: &str) -> Result<(), String> {
+    if bytes.is_empty() {
         return Err("Madify.exe".into());
     }
-    let new = exe.with_extension("new");
-    let r = std::fs::write(&new, app).and_then(|_| std::fs::rename(&new, exe));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&new);
+    if !crate::sha256::hex(bytes).eq_ignore_ascii_case(expected_sha) {
+        return Err("SHA-256 payload mismatch".into());
     }
-    r.map_err(|e| e.to_string())
+    let new = exe.with_extension("new");
+    if let Err(e) = std::fs::write(&new, bytes) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e.to_string());
+    }
+    let written = std::fs::read(&new).map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        e.to_string()
+    })?;
+    if !crate::sha256::hex(&written).eq_ignore_ascii_case(expected_sha) {
+        let _ = std::fs::remove_file(&new);
+        return Err("SHA-256 disk verify failed".into());
+    }
+    if let Err(e) = std::fs::rename(&new, exe) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Write next to it first and then swap, so that the old exe stays intact when the disk is full.
+fn put(exe: &Path) -> Result<(), String> {
+    let (_, sha) = verify_embedded()?;
+    put_verified(exe, app(), &sha)
 }
 
 pub fn install(desktop: bool, start: bool, lang: usize, step: impl Fn(f32)) -> Result<PathBuf, String> {
@@ -154,6 +216,7 @@ pub fn install(desktop: bool, start: bool, lang: usize, step: impl Fn(f32)) -> R
     let q = |p: &Path| format!("\"{}\"", p.display());
     set(w!("DisplayName"), "HYUN");
     set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
+    set_num(w!("HyunEpoch"), 1);
     set(w!("Publisher"), "HYUN");
     set(w!("DisplayIcon"), &q(&exe));
     set(w!("InstallLocation"), &dir.display().to_string());
@@ -185,6 +248,7 @@ pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
     if exe == home().join("Madify.exe") {
         let _ = std::env::current_exe().and_then(|me| std::fs::copy(me, home().join("Uninstall.exe")));
         set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
+        set_num(w!("HyunEpoch"), 1);
     }
     step(1.0);
     Ok(exe.into())
@@ -262,5 +326,53 @@ pub fn tidy() {
                 let _ = std::fs::remove_file(f.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_order_handles_semver_and_rc() {
+        assert!(order("1.2.4") > order("1.2.3"));
+        assert!(order("1.0.0") > order("1.0.0-rc2"));
+        assert!(order("1.0.0-rc2") > order("1.0.0-rc1"));
+        assert_eq!(order("v1.2.3"), order("1.2.3"));
+    }
+
+    #[test]
+    fn legacy_1_2_3_upgrades_once_to_hyun_1_0_rc1_without_allowing_future_downgrade() {
+        use std::cmp::Ordering::*;
+        // Installed legacy Preview/Madify 1.2.3 (no HyunEpoch) upgrades cleanly to 1.0.0-rc.1
+        assert_eq!(compare_installed("1.2.3", false, "1.0.0-rc.1"), Less);
+        // Once on HyunEpoch >= 1, standard SemVer ordering applies strictly (no silent downgrade)
+        assert_eq!(compare_installed("1.2.3", true, "1.0.0-rc.1"), Greater);
+        assert_eq!(compare_installed("1.0.0-rc.1", true, "1.0.0-rc.2"), Less);
+        assert_eq!(compare_installed("1.0.0-rc.1", true, "1.0.0"), Less);
+        assert_eq!(compare_installed("1.0.0", true, "1.0.0-rc.1"), Greater);
+        assert_eq!(compare_installed("1.0.0-rc.1", true, "1.0.0-rc.1"), Equal);
+    }
+
+    #[test]
+    fn put_verified_swaps_atomically_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join(format!("hyun-setup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Madify.exe");
+        let payload = b"HYUN-TEST-BINARY-PAYLOAD";
+        let sha = crate::sha256::hex(payload);
+
+        // Matching SHA-256 commits atomically and leaves no .new file
+        put_verified(&exe, payload, &sha).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), payload);
+        assert!(!exe.with_extension("new").exists());
+
+        // Wrong SHA-256 MUST fail and leave the original exe intact
+        let bad = put_verified(&exe, b"TAMPERED", &sha);
+        assert!(bad.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), payload);
+        assert!(!exe.with_extension("new").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

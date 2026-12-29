@@ -105,6 +105,8 @@ pub struct Settings {
     pub youtube_eco: bool,
     /// Request a brief lower WebView memory target for any idle HTTP(S) page.
     pub web_eco: bool,
+    /// WebEco 2.0 mode: performance, balanced (default), or extreme.
+    pub eco_mode: crate::sysmem::EcoMode,
     /// Copy bookmarks, history, and settings to the user's Google Drive. Off unless turned on.
     pub drive_sync: bool,
     /// The bookmarks bar shows only logos, without names. Folders keep their names.
@@ -178,6 +180,7 @@ impl Default for Settings {
             ram_cache: false,
             youtube_eco: false,
             web_eco: false,
+            eco_mode: crate::sysmem::EcoMode::Balanced,
             drive_sync: false,
             mark_icons: false,
             no_autoplay: false,
@@ -346,6 +349,59 @@ pub fn save<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
         .and_then(|raw| std::fs::write(&tmp, raw).ok())
         .and_then(|_| std::fs::rename(&tmp, dir.join(name)).ok())
         .is_some()
+}
+
+// Only the explicit appearance choice survives a private window. Neither this
+// file nor the copied picture is part of the synced settings or the session.
+const PRIVATE_WALL: &str = "private-wallpaper.json";
+
+fn private_picture(w: &str) -> Option<&str> {
+    let name = w.strip_prefix("file:")?;
+    let id = name.strip_prefix("private-wall-")?.strip_suffix(".img")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(name)
+}
+
+pub fn private_wallpaper(dir: &Path) -> Option<String> {
+    let w = load::<String>(dir, PRIVATE_WALL)?;
+    let theme = w.strip_prefix("tema:").and_then(|n| n.parse::<usize>().ok());
+    (w == "polos" || theme.is_some_and(|n| n < crate::scene::NAMES.len())
+        || private_picture(&w).is_some_and(|n| dir.join(n).is_file())).then_some(w)
+}
+
+/// None restores inheritance. Only discard an old, app-owned private copy
+/// after the new preference has been committed successfully.
+pub fn save_private_wallpaper(dir: &Path, choice: Option<&str>) -> bool {
+    let old = private_wallpaper(dir);
+    let ok = match choice {
+        Some(w) => save(dir, PRIVATE_WALL, w),
+        None => match std::fs::remove_file(dir.join(PRIVATE_WALL)) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        },
+    };
+    if ok && old.as_deref() != choice {
+        if let Some(name) = old.as_deref().and_then(private_picture) {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+    ok
+}
+
+pub fn import_private_picture(dir: &Path, src: &Path) -> std::io::Result<String> {
+    let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let name = format!("private-wall-{id}.img");
+    let path = dir.join(&name);
+    let mut from = std::fs::File::open(src)?;
+    let mut to = std::fs::File::create_new(&path)?;
+    let result = std::io::copy(&mut from, &mut to);
+    drop(to);
+    let w = format!("file:{name}");
+    if result.is_ok() && save_private_wallpaper(dir, Some(&w)) {
+        return Ok(w);
+    }
+    let _ = std::fs::remove_file(path);
+    result?;
+    Err(std::io::Error::other("private-wallpaper.json"))
 }
 
 /// Encrypt data with DPAPI (only the same Windows account can open it). For the Google refresh token.
@@ -718,10 +774,221 @@ pub fn doh_url(t: &str) -> Option<String> {
     good.then(|| format!("https://{host}/{path}"))
 }
 
+pub const BACKUP_FORMAT: &str = "hyun-profile-backup";
+pub const BACKUP_SCHEMA: u32 = 1;
+const BACKUP_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Portable, privacy-safe profile backup payload.
+/// Intentionally excludes cookies, passwords, login tokens, WebView2 storage, and browsing history.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProfileBackupPayload {
+    pub settings: Settings,
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub site_shields: crate::shield::Sites,
+    #[serde(default)]
+    pub zooms: std::collections::BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProfileBackup {
+    pub format: String,
+    pub schema_version: u32,
+    pub app_version: String,
+    pub created_at: u64,
+    pub checksum_sha256: String,
+    pub payload: ProfileBackupPayload,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::google::sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Export non-sensitive profile data (settings, bookmarks, site shields, per-site zoom) to a SHA-256 verified JSON file.
+pub fn export_profile_backup(
+    dest: &Path,
+    settings: &Settings,
+    bookmarks: &[Bookmark],
+    site_shields: &crate::shield::Sites,
+    zooms: &std::collections::BTreeMap<String, f64>,
+) -> Result<usize, String> {
+    let zooms: std::collections::BTreeMap<String, f64> = zooms
+        .iter()
+        .filter(|(_, z)| z.is_finite() && (0.25..=5.0).contains(*z))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let payload = ProfileBackupPayload {
+        settings: settings.clone(),
+        bookmarks: bookmarks.to_vec(),
+        site_shields: site_shields.clone(),
+        zooms,
+    };
+    let canonical = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let backup = ProfileBackup {
+        format: BACKUP_FORMAT.into(),
+        schema_version: BACKUP_SCHEMA,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        created_at: now(),
+        checksum_sha256: sha256_hex(&canonical),
+        payload,
+    };
+    let raw = serde_json::to_vec_pretty(&backup).map_err(|e| e.to_string())?;
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = dest.with_extension("json.tmp");
+    std::fs::write(&tmp, &raw).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(bookmarks.len())
+}
+
+/// Validate and restore a SHA-256 verified profile backup into `dir` atomically.
+/// Never touches `dir` if validation or integrity verification fails.
+pub fn import_profile_backup(src: &Path, dir: &Path) -> Result<ProfileBackupPayload, String> {
+    let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
+    if meta.len() > BACKUP_MAX_BYTES {
+        return Err("Backup file exceeds 16 MiB limit".into());
+    }
+    let raw = std::fs::read(src).map_err(|e| e.to_string())?;
+    let mut backup: ProfileBackup = serde_json::from_slice(&raw).map_err(|_| "Invalid backup JSON".to_string())?;
+    if backup.format != BACKUP_FORMAT || backup.schema_version != BACKUP_SCHEMA {
+        return Err("Unsupported backup format or version".into());
+    }
+    let canonical = serde_json::to_vec(&backup.payload).map_err(|e| e.to_string())?;
+    let expected = sha256_hex(&canonical);
+    if !backup.checksum_sha256.eq_ignore_ascii_case(&expected) {
+        return Err("Backup integrity check failed (SHA-256 mismatch)".into());
+    }
+    // Sanitize bounded fields before persisting.
+    backup.payload.settings.engine = backup.payload.settings.engine.min(ENGINES.len() - 1);
+    backup.payload.settings.scale = backup.payload.settings.scale.clamp(80, 150);
+    backup.payload.zooms.retain(|_, z| z.is_finite() && (0.25..=5.0).contains(z));
+
+    let targets: [(&str, Vec<u8>); 4] = [
+        ("pengaturan.json", serde_json::to_vec(&backup.payload.settings).map_err(|e| e.to_string())?),
+        ("bookmark.json", serde_json::to_vec(&backup.payload.bookmarks).map_err(|e| e.to_string())?),
+        (crate::shield::FILE, serde_json::to_vec(&backup.payload.site_shields).map_err(|e| e.to_string())?),
+        ("zoom.json", serde_json::to_vec(&backup.payload.zooms).map_err(|e| e.to_string())?),
+    ];
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+
+    // Phase 1: Snapshot pre-restore contents strictly; abort immediately if any existing file cannot be read.
+    let mut snapshots: Vec<Option<Vec<u8>>> = Vec::with_capacity(targets.len());
+    for (name, _) in &targets {
+        let p = dir.join(name);
+        match std::fs::read(&p) {
+            Ok(bytes) => snapshots.push(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => snapshots.push(None),
+            Err(e) => return Err(format!("Cannot snapshot existing {name} before restore: {e}")),
+        }
+    }
+
+    // Phase 2: Stage all 4 files to `.restore.tmp` before touching any live profile file.
+    let staged: Vec<PathBuf> = targets.iter().map(|(name, _)| dir.join(format!("{name}.restore.tmp"))).collect();
+    for (i, (_, bytes)) in targets.iter().enumerate() {
+        if let Err(e) = std::fs::write(&staged[i], bytes) {
+            for p in &staged {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("Failed to stage {}: {e}", targets[i].0));
+        }
+    }
+
+    // Phase 3: Commit all 4 files; on any failure, roll back previously committed files and report any rollback error explicitly.
+    let mut committed: Vec<usize> = Vec::with_capacity(targets.len());
+    for (i, (name, _)) in targets.iter().enumerate() {
+        let dest = dir.join(name);
+        if let Err(e) = std::fs::rename(&staged[i], &dest) {
+            for p in &staged {
+                let _ = std::fs::remove_file(p);
+            }
+            let mut rb_errs: Vec<String> = Vec::new();
+            for &idx in committed.iter().rev() {
+                let target_name = targets[idx].0;
+                let live = dir.join(target_name);
+                match &snapshots[idx] {
+                    Some(orig) => {
+                        let rb = dir.join(format!("{target_name}.rollback.tmp"));
+                        let ok = std::fs::write(&rb, orig)
+                            .and_then(|_| std::fs::rename(&rb, &live))
+                            .or_else(|_| {
+                                let _ = std::fs::remove_file(&rb);
+                                std::fs::write(&live, orig)
+                            });
+                        if let Err(re) = ok {
+                            rb_errs.push(format!("{target_name}: {re}"));
+                        }
+                    }
+                    None => {
+                        if let Err(re) = std::fs::remove_file(&live) {
+                            if re.kind() != std::io::ErrorKind::NotFound {
+                                rb_errs.push(format!("{target_name}: {re}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if rb_errs.is_empty() {
+                return Err(format!("Failed to commit {name} (rolled back cleanly): {e}"));
+            }
+            return Err(format!("Failed to commit {name} (ROLLBACK INCOMPLETE: {}): {e}", rb_errs.join("; ")));
+        }
+        committed.push(i);
+    }
+    Ok(backup.payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const G: &str = ENGINES[0].1;
+
+    #[test]
+    fn old_settings_without_eco_mode_default_to_balanced() {
+        let legacy = r#"{"web_eco":true,"sleep_secs":30,"discard_min":0}"#;
+        let s: Settings = serde_json::from_str(legacy).unwrap();
+        assert!(s.web_eco);
+        assert_eq!(s.eco_mode, crate::sysmem::EcoMode::Balanced);
+        assert_eq!(s.sleep_secs, 30);
+        assert_eq!(s.discard_min, 0);
+        let perf = Settings { web_eco: true, eco_mode: crate::sysmem::EcoMode::Performance, ..Default::default() };
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&perf).unwrap()).unwrap();
+        assert_eq!(round.eco_mode, crate::sysmem::EcoMode::Performance);
+    }
+
+    #[test]
+    fn private_wallpaper_is_local_independent_and_resettable() {
+        let dir = std::env::temp_dir().join(format!("hyun-wall-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let normal = dir.join("wallpaper-1.png");
+        std::fs::write(&normal, include_bytes!("../assets/hyun-mark.png")).unwrap();
+        let prefs = Settings { wallpaper: "file:wallpaper-1.png".into(), ..Default::default() };
+        assert!(save(&dir, "pengaturan.json", &prefs));
+        assert_eq!(private_wallpaper(&dir), None);
+        let w = import_private_picture(&dir, &normal).unwrap();
+        let copy = dir.join(private_picture(&w).unwrap());
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&normal).unwrap());
+        assert_eq!(private_wallpaper(&dir).as_ref(), Some(&w));
+        assert!(import_private_picture(&dir, &dir.join("missing")).is_err());
+        assert_eq!(private_wallpaper(&dir).as_ref(), Some(&w));
+        assert!(save_private_wallpaper(&dir, Some("tema:3")));
+        assert_eq!(private_wallpaper(&dir).as_deref(), Some("tema:3"));
+        assert!(!copy.exists());
+        assert!(save_private_wallpaper(&dir, Some("polos")));
+        assert_eq!(private_wallpaper(&dir).as_deref(), Some("polos"));
+        assert!(save_private_wallpaper(&dir, None));
+        assert_eq!(private_wallpaper(&dir), None);
+        assert!(save(&dir, PRIVATE_WALL, "file:wallpaper-1.png"));
+        assert!(private_wallpaper(&dir).is_none());
+        assert!(private_picture("file:private-wall-../foo.img").is_none());
+        assert!(save_private_wallpaper(&dir, None));
+        assert!(normal.exists());
+        assert_eq!(load::<Settings>(&dir, "pengaturan.json").unwrap().wallpaper, prefs.wallpaper);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ad_scripts_by_shape() {
@@ -910,5 +1177,105 @@ mod tests {
         assert!(load::<Settings>(&d, "a.json").is_none());
         assert!(d.join("a.json.rusak").exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn profile_backup_roundtrip_and_integrity_check() {
+        let d = std::env::temp_dir().join(format!("hyun-backup-test-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&d).unwrap();
+        let backup_file = d.join("hyun-backup.json");
+        let restore_dir = d.join("restored");
+
+        let set = Settings {
+            engine: 1,
+            web_eco: true,
+            eco_mode: crate::sysmem::EcoMode::Extreme,
+            discard_min: 0,
+            ..Default::default()
+        };
+        let marks = vec![Bookmark { url: "https://example.org/".into(), title: "Example".into(), folder: "Work".into() }];
+        let mut shields = crate::shield::Sites::new();
+        shields.insert("news.example".into(), crate::shield::Mode::Popups);
+        let mut zooms = std::collections::BTreeMap::new();
+        zooms.insert("example.org".into(), 1.25);
+
+        // Export succeeds and never leaks sensitive fields (cookies/passwords/tokens/history)
+        assert_eq!(export_profile_backup(&backup_file, &set, &marks, &shields, &zooms).unwrap(), 1);
+        let raw_text = std::fs::read_to_string(&backup_file).unwrap();
+        assert!(!raw_text.contains("sandi") && !raw_text.contains("cookie") && !raw_text.contains("riwayat"));
+
+        // Restore verifies SHA-256 and writes all 4 non-sensitive profile files atomically
+        let restored = import_profile_backup(&backup_file, &restore_dir).unwrap();
+        assert_eq!(restored.settings.engine, 1);
+        assert_eq!(restored.settings.eco_mode, crate::sysmem::EcoMode::Extreme);
+        assert_eq!(restored.bookmarks.len(), 1);
+        assert_eq!(restored.site_shields.get("news.example"), Some(&crate::shield::Mode::Popups));
+        assert_eq!(restored.zooms.get("example.org"), Some(&1.25));
+        assert!(restore_dir.join("pengaturan.json").is_file());
+        assert!(restore_dir.join("bookmark.json").is_file());
+        assert!(restore_dir.join("site-shields.json").is_file());
+        assert!(restore_dir.join("zoom.json").is_file());
+
+        // Tampering with backup payload MUST fail SHA-256 check and leave target directory untouched
+        let tampered_file = d.join("tampered.json");
+        std::fs::write(&tampered_file, raw_text.replace("Example", "Tampered")).unwrap();
+        let untouched_dir = d.join("untouched");
+        let err = import_profile_backup(&tampered_file, &untouched_dir).err().unwrap();
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        assert!(!untouched_dir.exists());
+
+        // Partial commit failure MUST roll back already-written files to their exact pre-restore snapshot
+        let rb_dir = d.join("rollback_case");
+        std::fs::create_dir_all(&rb_dir).unwrap();
+        let orig_set = Settings { engine: 4, discard_min: 15, ..Default::default() };
+        let orig_marks = vec![Bookmark { url: "https://original.example/".into(), title: "Original".into(), ..Default::default() }];
+        let mut orig_shields = crate::shield::Sites::new();
+        orig_shields.insert("orig.example".into(), crate::shield::Mode::Off);
+        assert!(save(&rb_dir, "pengaturan.json", &orig_set));
+        assert!(save(&rb_dir, "bookmark.json", &orig_marks));
+        assert!(save(&rb_dir, crate::shield::FILE, &orig_shields));
+        // Block the 4th target (`zoom.json`) with a directory so Phase 1 snapshot aborts before modifying any file!
+        std::fs::create_dir(rb_dir.join("zoom.json")).unwrap();
+        let snap_err = import_profile_backup(&backup_file, &rb_dir).err().unwrap();
+        assert!(snap_err.contains("Cannot snapshot existing zoom.json"), "unexpected error: {snap_err}");
+        assert_eq!(load::<Settings>(&rb_dir, "pengaturan.json").unwrap().engine, 4);
+        assert_eq!(load::<Vec<Bookmark>>(&rb_dir, "bookmark.json").unwrap()[0].title, "Original");
+        assert_eq!(
+            load::<crate::shield::Sites>(&rb_dir, crate::shield::FILE).unwrap().get("orig.example"),
+            Some(&crate::shield::Mode::Off)
+        );
+        // Ensure zero leftover staging/rollback temp files
+        for name in ["pengaturan.json", "bookmark.json", crate::shield::FILE, "zoom.json"] {
+            assert!(!rb_dir.join(format!("{name}.restore.tmp")).exists());
+            assert!(!rb_dir.join(format!("{name}.rollback.tmp")).exists());
+        }
+
+        // Phase 3 real rollback test: share-read lock on `zoom.json` lets Phase 1 snapshot succeed,
+        // commits first 3 files, fails on renaming `zoom.json`, and MUST roll back all 3 files cleanly!
+        std::fs::remove_dir(rb_dir.join("zoom.json")).unwrap();
+        std::fs::write(rb_dir.join("zoom.json"), b"{\"orig.example\":1.5}").unwrap();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only (blocks rename/replace in Phase 3)
+                .open(rb_dir.join("zoom.json"))
+                .unwrap();
+            let rb_err = import_profile_backup(&backup_file, &rb_dir).err().unwrap();
+            assert!(rb_err.contains("rolled back cleanly"), "unexpected error: {rb_err}");
+        }
+        assert_eq!(load::<Settings>(&rb_dir, "pengaturan.json").unwrap().engine, 4);
+        assert_eq!(load::<Settings>(&rb_dir, "pengaturan.json").unwrap().discard_min, 15);
+        assert_eq!(load::<Vec<Bookmark>>(&rb_dir, "bookmark.json").unwrap()[0].title, "Original");
+        assert_eq!(
+            load::<crate::shield::Sites>(&rb_dir, crate::shield::FILE).unwrap().get("orig.example"),
+            Some(&crate::shield::Mode::Off)
+        );
+        for name in ["pengaturan.json", "bookmark.json", crate::shield::FILE, "zoom.json"] {
+            assert!(!rb_dir.join(format!("{name}.restore.tmp")).exists());
+            assert!(!rb_dir.join(format!("{name}.rollback.tmp")).exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

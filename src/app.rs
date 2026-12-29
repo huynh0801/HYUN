@@ -126,10 +126,25 @@ pub enum Ev {
     Favicon(u64, Option<Image>, Vec<u8>),
     SiteMode(u64, String, crate::shield::Mode),
     ShieldReady(bool),
-    ShieldFirst(u64),
+    /// Cold-start first-page DNR extension load result (`ok = true` only when WebView2 loaded full ruleset).
+    ShieldFirst(u64, bool),
+    /// True WebView2 renderer PID map (`FrameId -> renderer PID`) from `GetProcessExtendedInfos`.
+    FramePids(HashMap<u32, u32>),
     ListenReady(u64, bool),
     ListenStatus(u64, engine::Listen),
     Audio(u64, bool),
+    /// Boolean-only tab protection flags (dirty form, upload, WebRTC/cam/mic call, video).
+    /// Third arg: `None` for main frame, `Some(fid)` for an independent child iframe.
+    Protect(u64, u8, Option<u64>),
+    /// Actual async result of `ICoreWebView2_3::TrySuspend` (`true` only when WebView2 confirmed suspension).
+    Suspended(u64, bool),
+    /// Quick WebEco 2.0 mode switch from toolbar meter menu or Resource Manager.
+    EcoMode(crate::sysmem::EcoMode),
+    /// Export / restore SHA-256 verified profile backup (non-sensitive data only).
+    BackupProfile(PathBuf),
+    RestoreProfile(PathBuf),
+    /// Deferred secondary startup work (downloads, icons, account, sync, initial memory sample).
+    PostStartup,
     Download(u64, i32),
     PageFullscreen(u64, bool),
     OpenTab(u64, String),
@@ -201,6 +216,7 @@ pub enum Ev {
     FolderDel(String),
     DelHistory(usize),
     Wallpaper(String),
+    UseRegularWallpaper,
     PickedImage(PathBuf),
     ClearHistory,
     ClearData,
@@ -212,6 +228,7 @@ pub enum Ev {
     Focus,
     Save,
     Tick,
+    EcoTick,
     SceneReady,
     MouseDown(i32, i32, u8),
     MouseUp(i32, i32),
@@ -351,6 +368,8 @@ pub enum Modal {
     ImportPass,
     AskPass(Vec<crate::passwords::Login>, usize),
     ExportMarks,
+    BackupProfile,
+    RestoreProfile,
     AskEngineRestart,
     RowMenu(usize),
     ExtMenu,
@@ -387,7 +406,7 @@ pub const SEEK_ID: i32 = 2;
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Listen, SiteShield, Menu, Omni, Tool(u8),
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
-    Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
+    Close, Max, Min, Meter, DouseBtn, EcoCycle, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
 }
 
@@ -420,28 +439,6 @@ impl Page {
     }
     fn info(self) -> Option<&'static (Page, &'static str, &'static str, &'static str)> {
         Self::INTERNAL.iter().find(|p| p.0 == self)
-    }
-}
-
-/// Give the last foreground page a short grace period for back-and-forth switches.
-/// Use tab IDs, not indices: the user can reorder or close tabs during the grace period.
-#[derive(Default)]
-struct RecentTab(Option<(u64, Instant)>);
-
-impl RecentTab {
-    const GRACE: Duration = Duration::from_secs(15);
-
-    fn remember(&mut self, id: u64, now: Instant) {
-        self.0 = Some((id, now + Self::GRACE));
-    }
-
-    fn keep(&mut self, now: Instant, pressure: bool) -> Option<u64> {
-        let (id, until) = self.0?;
-        if pressure || now >= until {
-            self.0 = None;
-            return None;
-        }
-        Some(id)
     }
 }
 
@@ -485,11 +482,22 @@ struct Tab {
     translating: bool,
     /// Ticks left until the memory left over from loading the page is cleaned up; 0 = none.
     tidy: u8,
+    /// Timestamp while an async HeapProfiler.collectGarbage call is in flight (prevents premature LOW trim before GC completes; auto-expires after 10s).
+    tidying: Option<Instant>,
     /// A new page has just appeared, so a zoom change comes from the engine and not from the user.
     zoom_due: bool,
     tidied: Option<Instant>,
     // Separate the maintenance cooldown from a short-lived foreground memory target.
     eco_since: Option<Instant>,
+    trim_pending: bool,
+    // Minimum working set during watch playback. Only armed after a WebEco YouTube collection.
+    video_floor_mb: Option<u64>,
+    // Number of gentle working-set trims completed on this watch page since load.
+    video_trims: u8,
+    /// Privacy-preserving boolean activity flags tracked independently for main frame and each child iframe
+    /// so main-frame updates never wipe iframe protection and closed/finished iframes release cleanly.
+    protect_main: crate::sysmem::TabProtect,
+    protect_subs: HashMap<u64, crate::sysmem::TabProtect>,
 }
 
 impl Tab {
@@ -503,8 +511,57 @@ impl Tab {
             icon,
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
-            translated: false, translating: false, tidy: 0, zoom_due: false, tidied: None, eco_since: None,
+            translated: false, translating: false, tidy: 0, tidying: None, zoom_due: false, tidied: None, eco_since: None, trim_pending: false, video_floor_mb: None, video_trims: 0,
+            protect_main: crate::sysmem::TabProtect::default(),
+            protect_subs: HashMap::new(),
         }
+    }
+
+    fn protect(&self) -> crate::sysmem::TabProtect {
+        self.protect_subs.values().fold(self.protect_main, |acc, &p| acc.merge(p))
+    }
+
+    fn clear_protect(&mut self) {
+        self.protect_main = crate::sysmem::TabProtect::default();
+        self.protect_subs.clear();
+    }
+
+    fn apply_protect(&mut self, p: crate::sysmem::TabProtect, frame: Option<u64>) {
+        match frame {
+            None => self.protect_main = p,
+            Some(fid) => {
+                if p == crate::sysmem::TabProtect::default() {
+                    self.protect_subs.remove(&fid);
+                } else if self.protect_subs.len() < 128 || self.protect_subs.contains_key(&fid) {
+                    self.protect_subs.insert(fid, p);
+                }
+            }
+        }
+    }
+
+    fn protect_reason(&self, awake: &[String]) -> Option<&'static str> {
+        let p = self.protect();
+        if p.call {
+            Some("Cuộc gọi")
+        } else if p.uploading || self.downloads > 0 {
+            Some("Tải tệp")
+        } else if p.dirty {
+            Some("Biểu mẫu")
+        } else if self.pip {
+            Some("PiP")
+        } else if self.audio {
+            Some("Âm thanh")
+        } else if self.pinned {
+            Some("Đã ghim")
+        } else if store::on_site(awake, &self.url) {
+            Some("Ngoại lệ")
+        } else {
+            None
+        }
+    }
+
+    fn tidy_in_flight(&self, now: Instant) -> bool {
+        self.tidying.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(10))
     }
 
     fn forget_media(&mut self) {
@@ -513,13 +570,32 @@ impl Tab {
     }
     /// `awake`: sites that must not be put to sleep.
     fn can_sleep(&self, awake: &[String]) -> bool {
-        self.view.as_ref().is_some_and(|v| !v.suspended) && self.idle_candidate(awake)
+        self.view.as_ref().is_some_and(|v| !v.suspended && !v.suspending) && self.can_suspend(awake)
+    }
+
+    /// Strict P0 guard for suspending (TrySuspend) or trimming a background tab.
+    fn can_suspend(&self, awake: &[String]) -> bool {
+        !self.shown
+            && !self.pinned
+            && !self.audio
+            && !self.pip
+            && !self.loading
+            && self.downloads == 0
+            && !self.protect().blocks_suspend()
+            && !store::on_site(awake, &self.url)
+    }
+
+    /// Strict P0 guard for discarding (dropping the WebView). Never drops dirty forms, uploads, calls, or active video.
+    fn can_discard(&self, awake: &[String]) -> bool {
+        self.can_suspend(awake) && !self.protect().blocks_discard()
     }
 
     // Match the actual page, including YouTube's in-page navigations. Don't lower the
-    // target during startup or when a video has been detached into a PiP window.
+    // target during startup, calls, uploads, or when a video has been detached into a PiP window.
     fn eco_allowed(&self, set: &Settings) -> bool {
+        let p = self.protect();
         if self.loading || self.pip || self.downloads != 0 || self.translating || self.err.is_some()
+            || p.uploading || p.call
             || self.page != Page::Web || store::on_site(&set.awake, &self.url) {
             return false;
         }
@@ -533,36 +609,87 @@ impl Tab {
         engine::youtube_watch(&self.url)
     }
 
-    // A memory target can trim the working set without freeing the JS heap.
-    // Keep the normal post-load collection for idle documents, but spare media.
+    // Never run recurring pressure cleanup on a media or call tab, including muted YouTube.
     fn media_active(&self) -> bool {
-        self.audio || self.pip || !self.media.is_empty() || self.youtube_watch()
+        let p = self.protect();
+        self.audio || self.pip || p.call || p.video_playing || !self.media.is_empty() || self.youtube_watch()
     }
 
-    // Return to normal on the next sync after the pulse (at most one 5s tick).
+    // Return to normal right after the 2s pulse (edge-triggered by WebView2 on NORMAL -> LOW).
     // A newly foregrounded tab must never inherit a background cleanup.
     fn eco_active(&self, set: &Settings, now: Instant) -> bool {
         self.tidy == 0 && self.eco_since.is_some_and(|at| self.seen <= at && now.saturating_duration_since(at) < Duration::from_secs(2))
             && self.eco_allowed(set)
     }
 
-    fn after_collection(&mut self, set: &Settings, started: Instant, now: Instant) {
+    fn after_collection(&mut self, set: &Settings, started: Instant, now: Instant, quiet: bool) {
         if self.shown && self.tidied == Some(started) && self.seen <= started && self.tidy == 0
             && now.saturating_duration_since(started) < Duration::from_secs(2)
-            && self.eco_allowed(set) && !self.media_active() {
-            self.eco_since = Some(now);
+            && self.eco_allowed(set) {
+            self.trim_pending = !quiet;
+            self.video_floor_mb = (set.web_eco && self.youtube_watch()).then_some(u64::MAX);
+            self.video_trims = 0;
+            if quiet { self.eco_since = Some(now); }
         }
     }
 
-    // Reclaim again only under sustained pressure, with a long cooldown for busy SPAs.
-    fn needs_reclaim(&self, set: &Settings, now: Instant) -> bool {
+    // If input interrupted the callback, retry the trim alone on an idle tick.
+    fn finish_pending_trim(&mut self, set: &Settings, now: Instant, quiet: bool) {
+        if !self.trim_pending { return; }
+        let eligible = self.shown && self.tidy == 0 && self.eco_allowed(set)
+            && self.tidied.is_some_and(|at| self.seen <= at && now.saturating_duration_since(at) < Duration::from_secs(20));
+        self.trim_pending = eligible && !quiet;
+        if eligible && quiet { self.eco_since = Some(now); }
+    }
+
+    // A watch page builds the player, recommendations and comments in separate bursts.
+    // Sample the existing process-tree total on the regular tick and adapt cooldown/rebound
+    // thresholds to real Windows memory pressure and power state (with hysteresis).
+    // Never force another JS collection or change the player's buffer or resolution.
+    fn finish_video_startup(&mut self, set: &Settings, now: Instant, total_mb: u64, idle: bool, policy: &crate::sysmem::AdaptivePolicy) -> bool {
+        let Some(floor) = self.video_floor_mb else { return false };
+        if self.trim_pending { return false; }
+        let Some(at) = self.eco_since else {
+            self.video_floor_mb = None;
+            return false;
+        };
+        let age = now.saturating_duration_since(at);
+        if !self.shown || self.seen > at || self.tidy != 0
+            || !set.web_eco || !self.youtube_watch() || !self.eco_allowed(set)
+            || self.view.as_ref().is_some_and(|v| v.listen.enabled()) {
+            self.video_floor_mb = None;
+            return false;
+        }
+        if age >= Duration::from_secs(3) && total_mb > 0 {
+            let due = if self.video_trims == 0 {
+                age >= Duration::from_secs(policy.video_startup_wait_secs)
+                    && (total_mb.saturating_sub(floor) >= policy.video_startup_rebound_mb || total_mb >= policy.video_startup_trigger_mb)
+            } else {
+                age >= Duration::from_secs(policy.video_steady_cooldown_secs)
+                    && total_mb.saturating_sub(floor) >= policy.video_steady_rebound_mb
+                    && total_mb >= policy.video_steady_min_mb
+            };
+            if idle && due {
+                self.video_trims = self.video_trims.saturating_add(1);
+                self.video_floor_mb = Some(u64::MAX);
+                self.eco_since = Some(now);
+                return true;
+            }
+            self.video_floor_mb = Some(floor.min(total_mb));
+        }
+        false
+    }
+
+    // Reclaim again only under sustained pressure, with an adaptive cooldown for busy SPAs.
+    fn needs_reclaim(&self, set: &Settings, now: Instant, cooldown_secs: u64) -> bool {
         set.web_eco && self.shown && self.tidy == 0 && !self.media_active()
-            && self.tidied.is_some_and(|at| now.saturating_duration_since(at.max(self.seen)) >= Duration::from_secs(90))
+            && self.tidied.is_some_and(|at| now.saturating_duration_since(at.max(self.seen)) >= Duration::from_secs(cooldown_secs))
             && self.eco_allowed(set)
     }
 
+    #[cfg(test)]
     fn idle_candidate(&self, awake: &[String]) -> bool {
-        !self.shown && !self.pinned && !self.audio && !self.pip && !self.loading && self.downloads == 0 && !store::on_site(awake, &self.url)
+        self.can_suspend(awake)
     }
     fn session_url(&self) -> &str {
         self.page.info().map_or(&self.url, |p| p.1)
@@ -665,16 +792,19 @@ pub struct App {
     save_warned: bool,
     env: Option<Env>,
     env_creating: bool,
+    profile_reads: Option<engine::ProfileReads>,
     last_death: Option<Instant>,
     tabs: Vec<Tab>,
     active: usize,
-    recent: RecentTab,
+    tracker: crate::sysmem::TabTracker,
     next_id: u64,
     closed: Vec<(String, String)>,
     /// Site logos by host, read from disk when first drawn; see `logo`. `None`: this site has no saved logo.
     icons: std::cell::RefCell<HashMap<String, Option<Rc<Image>>>>,
     /// Hosts whose logo has been requested since Madify was opened.
     icons_asked: std::collections::HashSet<String>,
+    history_icons_busy: bool,
+    history_checked: HashMap<String, Instant>,
     /// Latest favicon PNG bytes per host, saved when the site is bookmarked.
     fav_bytes: HashMap<String, Vec<u8>>,
     /// List of tab groups (index = group id - 1).
@@ -714,9 +844,18 @@ pub struct App {
     page_full: bool,
     user_full: bool,
     windowed: Option<(isize, WINDOWPLACEMENT)>,
+    private_wall_override: bool,
     wall: Option<(String, Surface)>,
+    /// Wallpaper key, client height, top strip and its average color for the toolbar text.
+    bar_wall: Option<(String, i32, Surface, u32)>,
     painting: Option<std::sync::mpsc::Receiver<Painted>>,
-    mem: Vec<(String, u64)>,
+    mem: Vec<engine::ProcMem>,
+    /// Live `FrameId -> renderer PID` mapping from WebView2 `GetProcessExtendedInfos`.
+    frame_pids: HashMap<u32, u32>,
+    /// Automatic retry counter when cold-start adblock extension registration fails.
+    shield_retries: u8,
+    sys_health: crate::sysmem::SystemHealth,
+    pressure_tier: crate::sysmem::PressureTier,
     minute: u16,
     content: RECT,
     menu: HWND,
@@ -742,6 +881,9 @@ pub struct App {
     spin: f32,
     /// Interval of the running animation timer; 0 = off.
     anim_ms: u32,
+    /// Interval of the maintenance timer (5000ms active, 15000ms minimized).
+    tick_ms: u32,
+    post_startup_done: bool,
     section: usize,
     scroll_max: i32,
     thumbs: Vec<Surface>,
@@ -851,16 +993,84 @@ pub fn key_to_cmd(vk: u16) -> Option<Cmd> {
     keys::find(keys::held(vk))
 }
 
+/// Read the session once, before creating native controls. A command-line address
+/// takes precedence over the restored tab, just as it does in App::start.
+pub struct Startup {
+    set: Settings,
+    session: Option<Session>,
+    url: Option<String>,
+    profile: Option<engine::ProfileReads>,
+    blocker: Option<std::thread::JoinHandle<Option<bool>>>,
+    kicked_env: Option<(String, bool, bool)>,
+}
+
+impl Startup {
+    fn opens_web(session: Option<&Session>, url: Option<&str>) -> bool {
+        let restored = session.and_then(|s| s.tabs.get(s.active.min(s.tabs.len().saturating_sub(1))));
+        url.or_else(|| restored.map(|t| t.url.as_str())).is_some_and(|u| !u.starts_with("madify://"))
+    }
+
+    pub fn read(dir: &std::path::Path, private: bool, url: Option<String>) -> Self {
+        let mut set: Settings = load(dir, "pengaturan.json").unwrap_or_else(|| Settings { lang: lang::first(), ..Default::default() });
+        set.engine = set.engine.min(ENGINES.len() - 1);
+        let session = if private || !set.restore { None } else { load::<Session>(dir, "sesi.json") };
+        let url = url.map(|u| store::resolve(&u, set.search_base()));
+        let profile = Self::opens_web(session.as_ref(), url.as_deref()).then(|| engine::ProfileReads::start(dir));
+        let sites = crate::shield::load(dir);
+        let home = dir.to_path_buf();
+        let blocker = Some(std::thread::spawn(move || crate::blocker::prepare(&home, &sites, private)));
+        Self { set, session, url, profile, blocker, kicked_env: None }
+    }
+
+    /// Start async WebView2 environment creation as early as possible (before GDI+ and secondary UI loads)
+    /// whenever the first tab opens a web URL and no custom audio-capture extension config is present.
+    pub fn kick_env(&mut self, dir: &std::path::Path, private: bool) {
+        if !Self::opens_web(self.session.as_ref(), self.url.as_deref()) {
+            return;
+        }
+        if !private && dir.join("ekstensi.json").exists() {
+            return; // wait for load_exts so want_grab() is exact
+        }
+        let used: EngineSet = load(dir, "setelan-mesin.json").unwrap_or_default();
+        let want = if private || engine::running(dir) {
+            used.clone()
+        } else {
+            EngineSet(String::new(), self.set.ram_cache, self.set.no_gpu)
+        };
+        if want != used {
+            let _ = store::save(dir, "setelan-mesin.json", &want);
+        }
+        let dns = match self.set.dns {
+            0 => String::new(),
+            i if i < ui::DNS.len() - 1 => ui::DNS[i].2.into(),
+            _ => self.set.dns_own.clone(),
+        };
+        if engine::create_env(dir, &dns, &want.0, want.1, want.2, self.profile.take()).is_ok() {
+            self.kicked_env = Some((want.0, want.1, want.2));
+        }
+    }
+
+    pub fn open(self, hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) {
+        let mut app = App::new(hwnd, edit, popup, menu, dir, private, dpi, self.set, self.blocker);
+        if let Some((grab, lean, soft)) = self.kicked_env {
+            app.grab = grab;
+            app.lean = lean;
+            app.soft = soft;
+            app.env_creating = true;
+        }
+        APP.set(Some(app));
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().start(self.session, self.url, self.profile));
+    }
+}
+
 impl App {
-    pub fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) -> Self {
-        let mut set: Settings = load(&dir, "pengaturan.json").unwrap_or_else(|| Settings { lang: lang::first(), ..Default::default() });
+    fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32, mut set: Settings, blocker: Option<std::thread::JoinHandle<Option<bool>>>) -> Self {
+        let private_wall = if private { store::private_wallpaper(&dir) } else { None };
+        let private_wall_override = private_wall.is_some();
+        if let Some(w) = private_wall { set.wallpaper = w; }
         set.sleep_secs = set.sleep_secs.clamp(5, 3600);
         set.burn_min = set.burn_min.clamp(1, 240);
-        set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
-        let home = dir.clone();
-        let sites = crate::shield::load(&dir);
-        let blocker = Some(std::thread::spawn(move || crate::blocker::prepare(&home, &sites, private)));
         engine::STILL.set(set.no_autoplay);
         engine::ASK.set(set.ask_dl);
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
@@ -873,6 +1083,8 @@ impl App {
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (tr_tx, tr_rx) = std::sync::mpsc::channel();
         let (media_tx, media_rx) = std::sync::mpsc::channel();
+        let sys_health = crate::sysmem::SystemHealth::sample();
+        let pressure_tier = crate::sysmem::PressureTier::default().update(sys_health, false);
         let mut app = Self {
             hwnd, edit, popup, private, set, marks,
             mark_dir: String::new(),
@@ -901,14 +1113,17 @@ impl App {
             save_warned: false,
             env: None,
             env_creating: false,
+            profile_reads: None,
             last_death: None,
             tabs: vec![],
             active: 0,
-            recent: RecentTab::default(),
+            tracker: crate::sysmem::TabTracker::default(),
             next_id: 1,
             closed: vec![],
             icons: Default::default(),
             icons_asked: Default::default(),
+            history_icons_busy: false,
+            history_checked: HashMap::new(),
             fav_bytes: HashMap::new(),
             groups: Vec::new(),
             modals: vec![],
@@ -939,9 +1154,15 @@ impl App {
             page_full: false,
             user_full: false,
             windowed: None,
+            private_wall_override,
             wall: None,
+            bar_wall: None,
             painting: None,
             mem: vec![],
+            frame_pids: HashMap::new(),
+            shield_retries: 0,
+            sys_health,
+            pressure_tier,
             minute: 99,
             content: RECT::default(),
             menu,
@@ -958,6 +1179,8 @@ impl App {
             is_default: false,
             spin: 0.0,
             anim_ms: 0,
+            tick_ms: 5000,
+            post_startup_done: false,
             section: ui::LOOK,
             scroll_max: 0,
             thumbs: vec![],
@@ -998,21 +1221,15 @@ impl App {
         lang::set(app.set.lang);
         keys::set(&app.set.keys);
         engine::set_translate_cfg(&app.set.tr_lang, app.set.tr_quick);
-        app.load_dls();
         app.load_exts();
-        app.load_icons();
-        app.load_account();
-        app.load_sync();
-        app.start_sync();
-        app.mem = engine::memory_report(None);
         app.set_edit_font();
         app.apply_mode();
         app
     }
 
-    pub fn start(&mut self, url: Option<String>) {
-        let sess = if self.private || !self.set.restore { None } else { load::<Session>(&self.dir, "sesi.json") };
-        if let Some(s) = sess {
+    fn start(&mut self, session: Option<Session>, url: Option<String>, profile: Option<engine::ProfileReads>) {
+        self.profile_reads = profile;
+        if let Some(s) = session {
             for t in &s.tabs {
                 let i = self.add_tab(&t.url, &t.title);
                 self.tabs[i].pinned = t.pinned;
@@ -1022,19 +1239,72 @@ impl App {
             self.active = s.active.min(self.tabs.len().saturating_sub(1));
         }
         if let Some(u) = url {
-            self.add_tab(&store::resolve(&u, self.set.search_base()), "");
+            self.add_tab(&u, "");
             self.active = self.tabs.len() - 1;
         }
         if self.tabs.is_empty() {
             let own = self.ext_newtab().filter(|_| self.set.welcomed);
             self.add_tab(own.as_deref().unwrap_or("madify://home"), "");
         }
+        // Start async WebView2 environment creation before loading secondary UI state so
+        // disk reads overlap with WebView2 process boot.
         self.activate(self.active);
+        if self.tabs[self.active].page != Page::Web {
+            self.finish_post_startup();
+        }
         if !self.private && !self.set.welcomed {
             self.intro_start();
         }
         self.sync();
         self.drive();
+    }
+
+    /// Run secondary startup I/O (downloads, bookmark icons, account, Drive sync, initial memory sample)
+    /// once after the first web page loads (or immediately when starting on an internal page).
+    fn finish_post_startup(&mut self) {
+        if self.post_startup_done {
+            return;
+        }
+        self.post_startup_done = true;
+        self.load_dls();
+        self.load_icons();
+        self.load_account();
+        self.load_sync();
+        self.start_sync();
+        self.mem = engine::memory_report(self.env.as_ref());
+    }
+
+    /// True when the entire Rust chrome is invisible (minimized or fullscreen web page with no peek/sidebar),
+    /// so we can skip animation timers and GDI+ `InvalidateRect` wakeups.
+    fn chrome_hidden(&self) -> bool {
+        self.minimized
+            || (self.full()
+                && !self.peek
+                && self.intro.is_none()
+                && self.tabs[self.active].shown
+                && self.tabs[self.active].page == Page::Web
+                && self.content.left == 0)
+    }
+
+    fn policy(&self) -> crate::sysmem::AdaptivePolicy {
+        crate::sysmem::AdaptivePolicy::compute(
+            self.set.eco_mode,
+            self.pressure_tier,
+            self.sys_health,
+            self.tabs.len(),
+            self.mem_total(),
+            self.set.sleep_secs,
+            self.set.discard_min,
+        )
+    }
+
+    fn set_tick_interval(&mut self, ms: u32) {
+        if self.tick_ms != ms {
+            self.tick_ms = ms;
+            unsafe {
+                SetTimer(Some(self.hwnd), 1, ms, None);
+            }
+        }
     }
 
     fn s(&self, v: i32) -> i32 {
@@ -1082,7 +1352,88 @@ impl App {
     }
     /// Memory of all processes, in MB.
     fn mem_total(&self) -> u64 {
-        self.mem.iter().map(|m| m.1).sum::<u64>() / 1_048_576
+        self.mem.iter().map(|m| m.priv_ws).sum::<u64>() / 1_048_576
+    }
+    pub(super) fn commit_total(&self) -> u64 {
+        self.mem.iter().map(|m| m.commit).sum::<u64>() / 1_048_576
+    }
+    pub(super) fn eco_label(&self) -> &'static str {
+        if !self.set.web_eco {
+            return "Tắt";
+        }
+        match self.set.eco_mode {
+            crate::sysmem::EcoMode::Performance => "Performa",
+            crate::sysmem::EcoMode::Balanced => "Seimbang",
+            crate::sysmem::EcoMode::Extreme => "Hemat Ekstrem",
+        }
+    }
+    pub(super) fn tier_label(&self) -> &'static str {
+        match self.pressure_tier {
+            crate::sysmem::PressureTier::Abundant => "Dư RAM",
+            crate::sysmem::PressureTier::Normal => "Bình thường",
+            crate::sysmem::PressureTier::High => "Áp lực cao",
+            crate::sysmem::PressureTier::Critical => "Thiếu RAM",
+        }
+    }
+    pub(super) fn tab_mem_info(&self, idx: usize) -> (u64, u64, usize) {
+        let Some(fid) = self.tabs.get(idx).and_then(|t| t.view.as_ref()).map(|v| v.frame_id()).filter(|&f| f != 0) else {
+            return (0, 0, 0);
+        };
+        let Some(&pid) = self.frame_pids.get(&fid) else {
+            return (0, 0, 0);
+        };
+        let shared = self.tabs.iter().filter(|t| {
+            t.view.as_ref().map(|v| v.frame_id()).and_then(|f| self.frame_pids.get(&f).copied()) == Some(pid)
+        }).count();
+        self.mem.iter().find(|m| m.pid == pid).map_or((0, 0, shared), |m| (m.priv_ws, m.commit, shared))
+    }
+    pub(super) fn tab_resource_tag(&self, idx: usize) -> (String, u32) {
+        let Some(t) = self.tabs.get(idx) else { return (String::new(), 0x808080) };
+        if idx == self.active {
+            return ("ĐANG XEM".into(), self.ac());
+        }
+        if t.page != Page::Web {
+            return ("NỘI BỘ".into(), 0x7c8698);
+        }
+        if t.view.is_none() {
+            return ("ĐÃ GIẢI PHÓNG".into(), 0x6b7280);
+        }
+        if let Some(reason) = t.protect_reason(&self.set.awake) {
+            return (format!("BẢO VỆ · {reason}"), 0xd97706);
+        }
+        if t.view.as_ref().is_some_and(|v| v.suspended) {
+            return ("NGỦ".into(), 0x2563eb);
+        }
+        let now = Instant::now();
+        let policy = self.policy();
+        let active_id = self.tabs[self.active].id;
+        let hot = self.tracker.hot_ids(active_id, now, policy.hot_tab_count, policy.hot_freq_bonus, policy.hot_window_secs);
+        let sleep = Duration::from_secs(if self.set.web_eco { policy.sleep_secs } else { self.set.sleep_secs });
+        match crate::sysmem::TabTracker::classify(false, false, hot.contains(&t.id), t.seen.elapsed(), sleep) {
+            crate::sysmem::TabTemp::Hot => ("HOT".into(), 0x16a34a),
+            crate::sysmem::TabTemp::Warm => ("WARM".into(), 0xca8a04),
+            crate::sysmem::TabTemp::Cold => ("COLD".into(), 0x64748b),
+        }
+    }
+    pub(super) fn resource_counts(&self) -> (usize, usize, usize) {
+        let now = Instant::now();
+        let policy = self.policy();
+        let active_id = self.tabs[self.active].id;
+        let hot_ids = self.tracker.hot_ids(active_id, now, policy.hot_tab_count, policy.hot_freq_bonus, policy.hot_window_secs);
+        let mut hot = 1usize;
+        let mut asleep = 0usize;
+        let mut prot = 0usize;
+        for (i, t) in self.tabs.iter().enumerate() {
+            if i == self.active { continue; }
+            if t.protect_reason(&self.set.awake).is_some() {
+                prot += 1;
+            } else if t.view.as_ref().is_some_and(|v| v.suspended) {
+                asleep += 1;
+            } else if hot_ids.contains(&t.id) {
+                hot += 1;
+            }
+        }
+        (hot, asleep, prot)
     }
     /// Memory use relative to the limit, 0 to 1.
     fn heat(&self) -> f32 {
@@ -1287,12 +1638,17 @@ impl App {
     fn activate(&mut self, i: usize) {
         let i = i.min(self.tabs.len() - 1);
         let now = Instant::now();
-        let old = &mut self.tabs[self.active];
-        old.seen = now;
-        if i != self.active && old.shown {
-            self.recent.remember(old.id, now);
+        let (old_id, old_shown) = {
+            let old = &mut self.tabs[self.active];
+            old.seen = now;
+            (old.id, old.shown)
+        };
+        if i != self.active && old_shown {
+            self.tracker.record_leave(old_id, now);
         }
         self.active = i;
+        let new_id = self.tabs[i].id;
+        self.tracker.record_enter(new_id, now);
         if self.tabs[i].group != 0 {
             if let Some(g) = self.groups.get_mut(self.tabs[i].group as usize - 1) {
                 g.collapsed = false;
@@ -1310,8 +1666,12 @@ impl App {
     fn entered_page(&mut self) {
         match self.cur().page {
             Page::Web => self.ensure_view(self.active),
-            Page::Memory => self.mem = engine::memory_report(self.env.as_ref()),
-            _ => {}
+            Page::Memory => {
+                self.finish_post_startup();
+                self.mem = engine::memory_report(self.env.as_ref());
+                engine::refresh_frame_pids(self.env.as_ref());
+            }
+            _ => self.finish_post_startup(),
         }
     }
 
@@ -1416,7 +1776,7 @@ impl App {
         if want != used {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "setelan-mesin.json", &want);
         }
-        engine::create_env(&self.dir, &self.dns_url(), &self.grab, self.lean, self.soft)
+        engine::create_env(&self.dir, &self.dns_url(), &self.grab, self.lean, self.soft, self.profile_reads.take())
     }
 
     /// A setting that needs a new engine was changed while the old one still runs.
@@ -1619,6 +1979,7 @@ impl App {
         }
         self.dl_guard(Some(self.tabs[i].id));
         let t = self.tabs.remove(i);
+        self.tracker.remove(t.id);
         if t.page == Page::Web && t.burn.is_none() {
             self.closed.push((t.url.clone(), t.title.clone()));
             if self.closed.len() > 25 {
@@ -1647,6 +2008,9 @@ impl App {
         let (gone, kept): (Vec<Tab>, Vec<Tab>) =
             std::mem::take(&mut self.tabs).into_iter().partition(|t| t.id != cur && t.downloads == 0 && ids.contains(&t.id));
         self.tabs = kept;
+        for t in &gone {
+            self.tracker.remove(t.id);
+        }
         self.active = self.index(cur).unwrap_or(0);
         self.closed.extend(gone.iter().filter(|t| t.page == Page::Web && t.burn.is_none()).map(|t| (t.url.clone(), t.title.clone())));
         let extra = self.closed.len().saturating_sub(25);
@@ -1829,6 +2193,22 @@ impl App {
         img
     }
 
+    fn load_history_icons(&mut self, hosts: Vec<String>) {
+        if self.private || self.history_icons_busy || hosts.is_empty() { return; }
+        self.history_icons_busy = true;
+        if self.history_checked.len() >= 500 { self.history_checked.clear(); }
+        for host in &hosts {
+            self.history_checked.insert(host.clone(), Instant::now());
+        }
+        let (dir, tx, hwnd) = (self.dir.clone(), self.ext_tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let icons = icon::history(&dir, &hosts);
+            if tx.send(crate::crx::Msg::HistoryIcons(icons)).is_ok() {
+                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_EXT, WPARAM(0), LPARAM(0)) };
+            }
+        });
+    }
+
     fn visit(&mut self, i: usize) {
         let t = &self.tabs[i];
         if self.private || t.burn.is_some() || !t.url.starts_with("http") {
@@ -1896,10 +2276,12 @@ impl App {
 
     fn handle(&mut self, ev: Ev) {
         let mut paint = true;
-        // Only the drawn controls change on an animation frame.
-        let layout = !matches!(ev, Ev::Anim);
+        // Painting hover feedback and updating navigation buttons do not
+        // change WebView bounds or the memory state of background tabs.
+        let layout = !matches!(ev, Ev::Anim | Ev::MouseLeave | Ev::Moved | Ev::Nav(..) | Ev::Inspector | Ev::Dom(_));
         match ev {
             Ev::EnvReady(Ok(env)) => {
+                crate::prof("env_ready");
                 self.env_creating = false;
                 self.env = Some(env);
                 for i in 0..self.tabs.len() {
@@ -1937,13 +2319,16 @@ impl App {
             }
             Ev::Title(id, t) => {
                 if let Some(i) = self.index(id) {
-                    let url = self.tabs[i].url.clone();
-                    let burn = self.tabs[i].burn.is_some();
-                    if let Some(v) = self.history.iter_mut().rev().take(20).find(|v| !burn && v.url == url) {
-                        v.title = t.clone();
-                        self.history_dirty = true;
+                    let tab = &mut self.tabs[i];
+                    if tab.burn.is_none() {
+                        if let Some(v) = self.history.iter_mut().rev().take(20).find(|v| v.url == tab.url) {
+                            if v.title != t {
+                                v.title.clone_from(&t);
+                                self.history_dirty = true;
+                            }
+                        }
                     }
-                    self.tabs[i].title = t;
+                    tab.title = t;
                 }
             }
             Ev::Source(id, url, new_doc) => {
@@ -1956,6 +2341,9 @@ impl App {
                     let t = &mut self.tabs[i];
                     if !new_doc && t.tidy == 0 && url != t.url && t.tidied.is_none_or(|a| a.elapsed() > Duration::from_secs(60)) {
                         t.tidy = 3;
+                    }
+                    if new_doc {
+                        t.clear_protect();
                     }
                     self.tabs[i].url = url;
                     if moved || new_doc {
@@ -1972,27 +2360,95 @@ impl App {
                 }
             }
             Ev::HeapCleaned(id, started) => {
-                // Ignore stale callbacks after navigation, input or a tab switch.
-                let t = &mut self.tabs[self.active];
-                if t.id == id && crate::shell::idle_ms() >= 700 {
-                    t.after_collection(&self.set, started, Instant::now());
+                let quiet = crate::shell::idle_ms() >= 700 || unsafe { GetForegroundWindow() } != self.hwnd;
+                let now = Instant::now();
+                let mut armed = false;
+                let policy = self.policy();
+                let active_id = self.tabs[self.active].id;
+                let hot = self.tracker.hot_ids(active_id, now, policy.hot_tab_count, policy.hot_freq_bonus, policy.hot_window_secs);
+                if let Some(i) = self.index(id) {
+                    let t = &mut self.tabs[i];
+                    t.tidying = None;
+                    if i == self.active {
+                        let prev = t.eco_since;
+                        t.after_collection(&self.set, started, now, quiet);
+                        armed = t.eco_since != prev && t.eco_since.is_some();
+                    } else if !t.shown && t.tidied == Some(started) && t.can_suspend(&self.set.awake) && !hot.contains(&t.id) {
+                        // Single clean NORMAL -> LOW transition right after post-load GC frees V8 heap
+                        // (never toggle false -> true repeatedly, which caused Preview 7's page-fault spike).
+                        if let Some(v) = &mut t.view {
+                            if !v.suspended {
+                                v.set_low_memory(true);
+                                self.tracker.mark_trimmed(t.id, now);
+                            }
+                        }
+                    }
                 }
+                if armed { self.arm_eco_timer(2100); }
                 paint = false;
             }
             Ev::Loading(id) => {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].loading = true;
+                    self.tabs[i].trim_pending = false;
+                    self.tabs[i].video_floor_mb = None;
+                    self.tabs[i].video_trims = 0;
+                    self.tabs[i].tidy = 0;
+                    self.tabs[i].tidying = None;
                     self.tabs[i].eco_since = None;
                     self.tabs[i].err = None;
                     self.tabs[i].pip = false;
                     self.tabs[i].readable = false;
+                    self.tabs[i].clear_protect();
                     self.tabs[i].forget_media();
                 }
             }
-            Ev::ShieldFirst(id) => {
+            Ev::ShieldFirst(id, ok) => {
+                crate::prof(if ok { "shield_first_ok" } else { "shield_first_fail" });
+                if !ok && self.shield_retries < 1 {
+                    if let (Some(dir), Some(v)) = (crate::blocker::home(), self.index(id).and_then(|i| self.tabs[i].view.as_ref())) {
+                        self.shield_retries += 1;
+                        v.refresh_shield(dir, Some(id));
+                        return;
+                    }
+                }
+                if !ok {
+                    engine::DNR_FALLBACK.set(true);
+                    for t in &self.tabs {
+                        if let Some(v) = &t.view {
+                            v.arm_fallback_filter();
+                        }
+                    }
+                    self.modals.push(Modal::Msg(
+                        "Bộ lọc quảng cáo DNR chưa thể khởi tạo sau khi thử lại; HYUN đã bật bộ lọc tên miền dự phòng đầy đủ (hosts.txt).".into(),
+                    ));
+                } else {
+                    engine::DNR_FALLBACK.set(false);
+                    self.shield_retries = 0;
+                }
                 if let Some(t) = self.index(id).map(|i| &self.tabs[i]) {
                     if let Some(v) = &t.view { v.first(id, &t.url); }
                 }
+            }
+            Ev::FramePids(map) => {
+                self.frame_pids = map;
+                if crate::prof_enabled() {
+                    let mut parts = Vec::new();
+                    for i in 0..self.tabs.len() {
+                        if let Some(v) = &self.tabs[i].view {
+                            let fid = v.frame_id();
+                            let pid = self.frame_pids.get(&fid).copied().unwrap_or(0);
+                            let (ws, commit, shared) = self.tab_mem_info(i);
+                            parts.push(format!(
+                                "t{i}:fid={fid}:pid={pid}:ws={:.2}:cm={:.2}:sh={shared}",
+                                ws as f64 / 1_048_576.0,
+                                commit as f64 / 1_048_576.0
+                            ));
+                        }
+                    }
+                    crate::prof(&format!("frame_pids n={} [{}]", self.frame_pids.len(), parts.join(",")));
+                }
+                paint = self.tabs[self.active].page == Page::Memory;
             }
             Ev::First(id) => {
                 if let Some(t) = self.index(id).map(|i| &self.tabs[i]) {
@@ -2003,24 +2459,36 @@ impl App {
             }
             Ev::Loaded(engine::POP_ID, ..) => self.ext_loaded(),
             Ev::Loaded(id, ok, code) => {
+                crate::prof("loaded");
+                if !self.post_startup_done {
+                    post(Ev::PostStartup);
+                }
                 if let Some(i) = self.index(id) {
                     self.tabs[i].loading = false;
                     self.tabs[i].zoom_due = false;
                     self.tabs[i].err = if ok { None } else { engine::why_failed(code) };
                     if ok {
-                        self.tabs[i].tidy = 2;
+                        let fast = self.tabs[i].shown && self.tabs[i].eco_allowed(&self.set);
+                        let bg_tidy = !self.tabs[i].shown && self.set.web_eco && self.policy().bg_tidy_enabled;
+                        self.tabs[i].tidy = if fast { 1 } else if bg_tidy || !self.set.web_eco { 2 } else { 0 };
+                        if fast { self.arm_eco_timer(3000); }
                         self.visit(i);
                         if let Some(v) = self.tabs[i].view.as_ref().filter(|_| self.tabs[i].url.starts_with("http")) {
+                            if matches!(crate::note::origin(&self.tabs[i].url),
+                                Some("https://www.youtube.com" | "https://youtube.com" | "https://m.youtube.com")) {
+                                v.run_element_script(include_str!("../assets/youtube-retry.js"), None);
+                            }
                             v.ask_readable(id);
                         }
                     }
                 }
             }
             Ev::Nav(id, b, f) => {
-                if let Some(i) = self.index(id) {
-                    self.tabs[i].back = b;
-                    self.tabs[i].fwd = f;
-                }
+                let Some(i) = self.index(id) else { return };
+                let t = &mut self.tabs[i];
+                if (t.back, t.fwd) == (b, f) { return; }
+                (t.back, t.fwd) = (b, f);
+                if i != self.active { return; }
             }
             Ev::Favicon(id, img, bytes) => {
                 if let Some(i) = self.index(id) {
@@ -2073,6 +2541,39 @@ impl App {
                     self.tabs[i].audio = on;
                     self.tabs[i].seen = Instant::now();
                 }
+            }
+            Ev::Protect(id, mask, frame) => {
+                if let Some(i) = self.index(id) {
+                    let p = crate::sysmem::TabProtect::from_mask(mask);
+                    self.tabs[i].apply_protect(p, frame);
+                }
+                paint = false;
+            }
+            Ev::Suspended(id, ok) => {
+                if let Some(i) = self.index(id) {
+                    let t = &mut self.tabs[i];
+                    let keep_awake = t.shown || !t.can_suspend(&self.set.awake);
+                    if let Some(v) = &mut t.view {
+                        v.suspending = false;
+                        if ok {
+                            if keep_awake {
+                                v.resume_if_needed();
+                            } else {
+                                v.suspended = true;
+                            }
+                        }
+                    }
+                }
+                paint = self.tabs[self.active].page == Page::Memory;
+            }
+            Ev::EcoMode(mode) => {
+                self.set.web_eco = true;
+                self.set.eco_mode = mode;
+                self.save_settings();
+            }
+            Ev::PostStartup => {
+                self.finish_post_startup();
+                paint = false;
             }
             Ev::Download(id, d) => {
                 if let Some(i) = self.index(id) {
@@ -2373,13 +2874,26 @@ impl App {
                 }
             }
             Ev::Wallpaper(w) => {
-                self.set.wallpaper = w;
-                self.wall = None;
-                self.save_settings();
+                if self.private && !store::save_private_wallpaper(&self.dir, Some(&w)) {
+                    self.modals.push(Modal::Msg(tr("Wallpaper gagal disimpan.").into()));
+                } else {
+                    self.apply_wallpaper(w, self.private);
+                }
+            }
+            Ev::UseRegularWallpaper => {
+                if self.private {
+                    if store::save_private_wallpaper(&self.dir, None) {
+                        let regular = load::<Settings>(&self.dir, "pengaturan.json").unwrap_or_default();
+                        self.apply_wallpaper(regular.wallpaper, false);
+                    } else {
+                        self.modals.push(Modal::Msg(tr("Wallpaper gagal disimpan.").into()));
+                    }
+                }
             }
             Ev::PickedImage(p) => self.use_image(p),
             Ev::ClearHistory => {
                 self.history.clear();
+                self.history_checked.clear();
                 self.history_dirty = true;
                 // The zoom list names sites too.
                 if !std::mem::take(&mut self.zooms).is_empty() {
@@ -2414,7 +2928,10 @@ impl App {
                 if min {
                     self.sync();
                     self.sleep_all_now();
+                    let urgent = self.dl_running() || self.tabs.iter().any(|t| t.burn.is_some());
+                    self.set_tick_interval(if urgent { 5000 } else { 15000 });
                 } else {
+                    self.set_tick_interval(5000);
                     self.ext_msg(); // installations that finished while the window was minimized
                 }
             }
@@ -2441,9 +2958,15 @@ impl App {
             }
             Ev::Save => self.save_all(),
             Ev::Tick => {
+                self.finish_post_startup();
                 self.ask_update();
                 self.refresh_exts();
-                paint = self.tick();
+                paint = self.tick() && !self.chrome_hidden();
+            }
+            Ev::EcoTick => {
+                self.disarm_eco_timer();
+                self.run_eco_tick();
+                paint = false;
             }
             Ev::Update => self.update_msg(),
             Ev::SceneReady => {
@@ -2492,6 +3015,35 @@ impl App {
                 let m = match std::fs::write(&f, crate::shell::to_html(&self.marks)) {
                     Ok(_) => trf("{} bookmark disimpan ke berkas.", &[&self.marks.len()]),
                     Err(e) => format!("{}\n\n{e}", tr("Bookmark gagal disimpan ke berkas.")),
+                };
+                self.modals.push(Modal::Msg(m));
+            }
+            Ev::BackupProfile(f) => {
+                let sites = crate::shield::current();
+                let m = match store::export_profile_backup(&f, &self.set, &self.marks, &sites, &self.zooms) {
+                    Ok(n) => trf("Profil dicadangkan ({} bookmark, terverifikasi SHA-256).", &[&n]),
+                    Err(e) => format!("{}\n\n{e}", tr("Gagal mencadangkan profil.")),
+                };
+                self.modals.push(Modal::Msg(m));
+            }
+            Ev::RestoreProfile(f) => {
+                if self.private {
+                    return;
+                }
+                let m = match store::import_profile_backup(&f, &self.dir) {
+                    Ok(restored) => {
+                        self.set = restored.settings;
+                        self.marks = restored.bookmarks;
+                        self.zooms = restored.zooms;
+                        crate::shield::load(&self.dir);
+                        lang::set(self.set.lang.min(lang::LANGS.len() - 1));
+                        self.apply_mode();
+                        self.switch_blocker();
+                        self.rescale();
+                        self.turn_around();
+                        trf("Profil dipulihkan ({} bookmark, SHA-256 cocok).", &[&self.marks.len()])
+                    }
+                    Err(e) => format!("{}\n\n{e}", tr("Gagal memulihkan profil.")),
                 };
                 self.modals.push(Modal::Msg(m));
             }
@@ -2805,11 +3357,10 @@ impl App {
             Ev::SyncDone => self.sync_done(),
             Ev::Dom(id) => {
                 if let Some(i) = self.index(id) {
-                    self.tabs[i].translated = false;
-                    self.tabs[i].translating = false;
-                }
-                if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
-                    v.paper(0xffffff);
+                    let t = &mut self.tabs[i];
+                    t.translated = false;
+                    t.translating = false;
+                    if let Some(v) = &t.view { v.paper(0xffffff); }
                 }
                 paint = false;
             }
@@ -2842,11 +3393,11 @@ impl App {
                 }
             }
             Ev::Douse => {
-                self.recent = RecentTab::default();
                 let mut n = 0;
                 for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
+                    let tid = t.id;
                     if let Some(v) = &mut t.view {
-                        v.suspend();
+                        v.suspend(tid);
                         n += 1;
                     }
                 }
@@ -2896,7 +3447,7 @@ impl App {
             self.sync();
         }
         self.drive();
-        if paint {
+        if paint && !self.chrome_hidden() {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
     }
@@ -2904,10 +3455,14 @@ impl App {
     /// Turn the animation timer on or off as needed.
     fn drive(&mut self) {
         self.side_timers();
-        let ms = match self.moving() {
-            false => 0,
-            true if self.easing() => 15,
-            true => 33, // only the loading circle: 30 frames per second is enough
+        let ms = if self.chrome_hidden() {
+            0
+        } else if self.easing() {
+            15
+        } else if self.intro.is_some() || self.tabs.iter().any(|t| t.loading) {
+            33
+        } else {
+            0
         };
         if ms != self.anim_ms {
             self.anim_ms = ms;
@@ -2941,6 +3496,7 @@ impl App {
     }
 
     fn view_ready(&mut self, id: u64, r: windows::core::Result<ICoreWebView2Controller>) {
+        crate::prof("view_ready_enter");
         let i = self.index(id);
         let ctl = match r {
             Ok(c) if id == engine::POP_ID => return self.ext_view(c),
@@ -2956,38 +3512,43 @@ impl App {
             let _ = unsafe { ctl.Close() }; // the tab was closed while the engine was still being prepared
             return;
         };
-        match View::new(ctl, env, id) {
+        let normal = self.tabs[i].burn.is_none();
+        let fresh = self.blocker.take().and_then(|b| b.join().ok()).flatten() == Some(true);
+        crate::prof(if fresh { "blocker_joined_fresh" } else { "blocker_joined_warm" });
+        let shield_dir = crate::blocker::home().filter(|_| fresh && normal && !self.private && self.set.adblock);
+        match View::new_with_shield(ctl, env, id, shield_dir.map(|d| d.as_path())) {
             Ok(mut v) => {
-                let web = self.web_rect();
+                crate::prof("view_new_done");
+                let web = self.web_rect(self.client_w());
                 crate::inspeksi::watch(v.process());
                 v.download_dir(&self.set.downloads);
                 v.bounds(web);
-                v.show(false);
+                // Avoid hiding a new foreground controller only to show it again in sync().
                 let t = &mut self.tabs[i];
+                let visible = i == self.active && t.page == Page::Web && !self.minimized && self.intro.is_none() && t.err.is_none();
+                v.show(visible);
                 v.mute(t.muted);
-                let normal = t.burn.is_none();
                 let url = t.url.clone();
                 t.creating = false;
-                t.shown = false;
+                t.shown = visible;
+                if visible { t.seen = Instant::now(); }
                 t.view = Some(v);
                 // Extensions are prepared before the first page loads.
                 if normal && (!std::mem::replace(&mut self.ext_synced, true) || self.has_stale()) {
                     self.sync_exts();
                 }
                 self.arm_scripts();
-                let fresh = self.blocker.take().and_then(|b| b.join().ok()).flatten() == Some(true);
                 let t = &mut self.tabs[i];
                 if let Some(v) = &t.view {
-                    // A main-frame exception must be active before the first navigation.
-                    if let Some(dir) = crate::blocker::home().filter(|_| fresh && normal && !self.private && self.set.adblock) {
-                        v.refresh_shield(dir, Some(id));
-                    } else {
+                    // When shield_dir was Some, View::new_with_shield already started refresh_shield
+                    // and Ev::ShieldFirst will trigger v.first(id, &url) once DNR is active.
+                    if shield_dir.is_none() {
                         v.use_blocker(fresh);
                         v.first(id, &url);
                     }
                 }
-                if i == self.active && t.page == Page::Web && unsafe { GetFocus() } != self.edit {
-                    self.focus_content();
+                if visible && unsafe { GetFocus() } != self.edit {
+                    if let Some(v) = &t.view { v.focus(); }
                 }
             }
             Err(e) => self.view_failed(i, &e),
@@ -3177,8 +3738,9 @@ impl App {
     /// tabs that are pinned, audible, in PiP, downloading, or loading keep running.
     fn sleep_all_now(&mut self) {
         for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
+            let tid = t.id;
             if let Some(v) = &mut t.view {
-                v.suspend();
+                v.suspend(tid);
             }
         }
     }
@@ -3192,6 +3754,9 @@ impl App {
         if !self.minimized {
             let before = self.mem_total();
             self.mem = engine::memory_report(self.env.as_ref());
+            if self.tabs[self.active].page == Page::Memory {
+                engine::refresh_frame_pids(self.env.as_ref());
+            }
             changed |= before != self.mem_total();
         }
         // The lava only changes on a clear shift, so that the wallpaper is not repainted back and forth.
@@ -3210,55 +3775,69 @@ impl App {
             }
         }
         let over = self.set.mem_limit > 0 && total > self.set.mem_limit;
-        let sleep_secs = if over { self.set.sleep_secs.min(5) } else { self.set.sleep_secs };
-        let (sleep, drop_after) = (Duration::from_secs(sleep_secs), Duration::from_secs(self.set.discard_min * 60));
+        self.sys_health = crate::sysmem::SystemHealth::sample();
+        self.pressure_tier = self.pressure_tier.update(self.sys_health, over);
+        let policy = self.policy();
+        let sleep = Duration::from_secs(if self.set.web_eco { policy.sleep_secs } else { self.set.sleep_secs });
+        let drop_after = policy.auto_discard_secs.map(Duration::from_secs);
         let idle_ms = crate::shell::idle_ms();
-        let quiet = idle_ms >= 700;
-        if over && idle_ms >= 5000 && !self.minimized {
+        // Activity in a different application need not delay page maintenance.
+        let quiet = idle_ms >= 700 || unsafe { GetForegroundWindow() } != self.hwnd;
+        let now = Instant::now();
+        let mut arm_pulse = false;
+        let current = &mut self.tabs[self.active];
+        let prev_eco = current.eco_since;
+        current.finish_pending_trim(&self.set, now, quiet);
+        arm_pulse |= current.eco_since != prev_eco && current.eco_since.is_some();
+        arm_pulse |= current.finish_video_startup(&self.set, now, total, idle_ms >= 1500 && !self.minimized, &policy);
+        let under_pressure = over || matches!(self.pressure_tier, crate::sysmem::PressureTier::High | crate::sysmem::PressureTier::Critical);
+        if under_pressure && idle_ms >= 5000 && !self.minimized {
             let t = &mut self.tabs[self.active];
             let now = Instant::now();
-            if t.needs_reclaim(&self.set, now) {
+            if t.needs_reclaim(&self.set, now, policy.reclaim_cooldown_secs) {
                 t.tidied = Some(now);
                 t.eco_since = Some(now);
+                arm_pulse = true;
             }
         }
-        for t in self.tabs.iter_mut().filter(|t| t.tidy > 0 && !t.loading) {
-            // Waits until the user is idle for a moment, because the cleanup briefly pauses the page's scripts.
-            if t.tidy > 1 || !quiet {
-                t.tidy = (t.tidy - 1).max(1);
-                continue;
-            }
-            t.tidy = 0;
-            if let Some(v) = t.view.as_ref().filter(|v| !v.suspended) {
-                let now = Instant::now();
-                t.tidied = Some(now);
-                let eco = t.shown && t.eco_allowed(&self.set);
-                if eco && t.media_active() {
-                    t.eco_since = Some(now);
-                } else {
-                    // Collect first, otherwise touching heap pages can undo the trim.
-                    t.eco_since = None;
-                    v.tidy(eco.then_some((t.id, now)));
-                }
-            }
+        if arm_pulse {
+            self.arm_eco_timer(2100);
         }
+        self.run_tidy(quiet);
+        let active_id = self.tabs[self.active].id;
+        let pressure = over || self.pressure_tier == crate::sysmem::PressureTier::Critical;
+        let hot = if self.minimized || pressure {
+            Vec::new()
+        } else {
+            self.tracker.hot_ids(active_id, now, policy.hot_tab_count, policy.hot_freq_bonus, policy.hot_window_secs)
+        };
         for (i, t) in self.tabs.iter_mut().enumerate() {
             // sync() timestamps visibility changes. Keep that timestamp while shown:
             // overwriting it here would immediately cancel the new foreground budget.
             if t.shown {
                 continue;
             }
-            if !t.idle_candidate(&self.set.awake) {
+            if !t.can_suspend(&self.set.awake) {
                 t.seen = Instant::now();
                 continue;
             }
             let idle = t.seen.elapsed();
+            let temp = crate::sysmem::TabTracker::classify(
+                i == self.active,
+                false,
+                hot.contains(&t.id),
+                idle,
+                sleep,
+            );
+            let tid = t.id;
             let Some(v) = &mut t.view else { continue };
-            if !v.suspended && idle >= sleep {
-                v.suspend();
+            if !v.suspended && !v.suspending && temp == crate::sysmem::TabTemp::Cold {
+                v.suspend(tid);
                 changed = true;
             }
-            if self.set.discard_min > 0 && idle >= drop_after && i != self.active {
+            // P0: drop_after is strictly None when user set discard_min == 0 ("Never"),
+            // and can_discard protects dirty forms, uploads, calls, media, pinned, and awake sites.
+            if drop_after.is_some_and(|d| idle >= d) && i != self.active && t.can_discard(&self.set.awake) {
                 t.view = None;
                 t.back = false;
                 t.fwd = false;
@@ -3268,6 +3847,7 @@ impl App {
         if self.intro.is_none() && self.tabs[self.active].page != Page::Home || self.minimized {
             self.wall = None; // the wallpaper bitmap is only kept while the start page is in use
         }
+        if self.minimized { self.bar_wall = None; }
         if self.intro.is_none() && self.tabs[self.active].page != Page::Settings || self.minimized {
             self.thumbs.clear();
             self.own_thumb = None;
@@ -3277,6 +3857,69 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    fn arm_eco_timer(&self, ms: u32) {
+        unsafe { SetTimer(Some(self.hwnd), 6, ms, None); }
+    }
+
+    fn disarm_eco_timer(&self) {
+        let _ = unsafe { KillTimer(Some(self.hwnd), 6) };
+    }
+
+    fn run_eco_tick(&mut self) {
+        let idle_ms = crate::shell::idle_ms();
+        let quiet = idle_ms >= 700 || unsafe { GetForegroundWindow() } != self.hwnd;
+        let now = Instant::now();
+        let prev = self.tabs[self.active].eco_since;
+        self.tabs[self.active].finish_pending_trim(&self.set, now, quiet);
+        if self.tabs[self.active].eco_since != prev && self.tabs[self.active].eco_since.is_some() {
+            self.arm_eco_timer(2100);
+        }
+        self.run_tidy(quiet);
+    }
+
+    fn run_tidy(&mut self, quiet: bool) {
+        let mut arm_pulse = false;
+        let policy = self.policy();
+        let now = Instant::now();
+        let active_id = self.tabs[self.active].id;
+        let hot = self.tracker.hot_ids(active_id, now, policy.hot_tab_count, policy.hot_freq_bonus, policy.hot_window_secs);
+        for t in self.tabs.iter_mut().filter(|t| t.tidy > 0 && !t.loading) {
+            // Waits until the user is idle for a moment, because the cleanup briefly pauses the page's scripts.
+            if t.tidy > 1 || !quiet {
+                t.tidy = (t.tidy - 1).max(1);
+                continue;
+            }
+            // Do not disturb Hot, protected, or non-bg-tidy background tabs with post-load CDP GC.
+            if !t.shown && (hot.contains(&t.id) || (self.set.web_eco && !policy.bg_tidy_enabled) || !t.can_suspend(&self.set.awake) || !self.tracker.can_trim(t.id, now, policy.tab_trim_cooldown_secs)) {
+                t.tidy = 0;
+                continue;
+            }
+            t.tidy = 0;
+            if let Some(v) = t.view.as_ref().filter(|v| !v.suspended) {
+                t.tidied = Some(now);
+                let eco = t.shown && t.eco_allowed(&self.set);
+                let bg_retrim = !t.shown && self.set.web_eco && policy.bg_tidy_enabled && t.can_suspend(&self.set.awake);
+                t.trim_pending = false;
+                t.video_floor_mb = None;
+                t.video_trims = 0;
+                if eco && t.media_active() && (!t.youtube_watch() || !self.set.web_eco || v.listen.enabled()) {
+                    // Preserve the low-latency path for audio, PiP and other media.
+                    t.eco_since = Some(now);
+                    arm_pulse = true;
+                } else {
+                    // Release post-load JS heap once while pages are still resident (zero double-evict faults).
+                    t.eco_since = None;
+                    let cb = (eco || bg_retrim).then_some((t.id, now));
+                    let queued = v.tidy(cb);
+                    t.tidying = (cb.is_some() && queued).then_some(now);
+                }
+            }
+        }
+        if arm_pulse {
+            self.arm_eco_timer(2100);
+        }
     }
 
     /// Close Ember tabs whose time is up. A tab that is downloading waits for its download to finish.
@@ -3297,10 +3940,10 @@ impl App {
     }
 
     /// Position of the web page in the window. `content` itself is always measured from the left.
-    fn web_rect(&self) -> RECT {
+    fn web_rect(&self, client_w: i32) -> RECT {
         let a = self.content;
         let w = a.right - a.left;
-        rect(side_x(a.left, w, self.client_w()), a.top, w, a.bottom - a.top)
+        rect(side_x(a.left, w, client_w), a.top, w, a.bottom - a.top)
     }
 
     /// The language changed: the layout direction may flip too, so all child windows are laid out again.
@@ -3360,10 +4003,26 @@ impl App {
         self.modals.push(Modal::Msg(msg));
     }
 
+    fn apply_wallpaper(&mut self, wallpaper: String, private_override: bool) {
+        self.set.wallpaper = wallpaper;
+        self.private_wall_override = private_override;
+        self.wall = None;
+        self.bar_wall = None;
+        self.own_thumb = None;
+        self.save_settings(); // skips private windows
+    }
+
     fn use_image(&mut self, src: PathBuf) {
         let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_ascii_lowercase();
         if Image::from_file(&src).is_none() {
             self.modals.push(Modal::Msg(tr("Gambar itu tidak bisa dibaca. Pakai berkas JPG, PNG, atau BMP.").into()));
+            return;
+        }
+        if self.private {
+            match store::import_private_picture(&self.dir, &src) {
+                Ok(w) => self.apply_wallpaper(w, true),
+                Err(e) => self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Wallpaper gagal disimpan.")))),
+            }
             return;
         }
         // Copied so that the wallpaper survives when the original image is moved.
@@ -3371,10 +4030,8 @@ impl App {
         match std::fs::copy(&src, self.dir.join(&name)) {
             Ok(_) => {
                 let old = self.set.wallpaper.strip_prefix("file:").map(|n| self.dir.join(n));
-                self.set.wallpaper = format!("file:{name}");
-                self.wall = None;
-                self.save_settings();
-                if let (Some(old), false) = (old, self.private) {
+                self.apply_wallpaper(format!("file:{name}"), false);
+                if let Some(old) = old {
                     let _ = std::fs::remove_file(old);
                 }
             }
@@ -3403,14 +4060,22 @@ impl App {
         if resized {
             self.content = content;
         }
-        let web = self.web_rect();
+        let web = self.web_rect(r.right);
         let (active, min, intro) = (self.active, self.minimized, self.intro.is_some());
-        let pressure = self.set.mem_limit > 0 && self.mem_total() > self.set.mem_limit;
+        let pressure = (self.set.mem_limit > 0 && self.mem_total() > self.set.mem_limit)
+            || self.pressure_tier == crate::sysmem::PressureTier::Critical;
         let now = Instant::now();
-        let recent = self.recent.keep(now, min || pressure);
+        let policy = self.policy();
+        let active_id = self.tabs[active].id;
+        let hot = if min || pressure {
+            Vec::new()
+        } else {
+            self.tracker.hot_ids(active_id, now, policy.hot_tab_count, policy.hot_freq_bonus, policy.hot_window_secs)
+        };
         // Submit the next frame before spending time on background controllers.
         let current = &mut self.tabs[active];
         let visible = current.page == Page::Web && !min && !intro && current.err.is_none();
+        let switched_in = visible && !current.shown;
         if visible {
             let low = current.shown && current.eco_active(&self.set, now);
             if let Some(v) = &mut current.view {
@@ -3429,18 +4094,36 @@ impl App {
             if i == active && visible {
                 continue;
             }
-            let Some(v) = &mut t.view else { continue };
             if t.shown {
-                v.show(false);
+                if let Some(v) = &mut t.view {
+                    v.show(false);
+                }
                 t.shown = false;
+                t.trim_pending = false;
+                t.video_floor_mb = None;
+                t.video_trims = 0;
                 t.seen = now;
             }
-            if v.suspended {
+            // Keep the tab-switch click frame O(1): defer background memory target updates on the
+            // exact frame a foreground tab becomes visible (prevents 20-tab switch COM overhead).
+            if switched_in {
                 continue;
             }
-            let low = Some(t.id) != recent && t.idle_candidate(&self.set.awake);
-            if let Some(v) = &mut t.view {
-                v.set_low_memory(low);
+            let suspendable = t.can_suspend(&self.set.awake);
+            let tab_id = t.id;
+            let tidy_done = t.tidy == 0 && !t.tidy_in_flight(now);
+            let warm_ready = now.saturating_duration_since(t.seen) >= Duration::from_secs(policy.warm_grace_secs);
+            let Some(v) = &mut t.view else { continue };
+            if v.suspended || v.suspending {
+                continue;
+            }
+            if hot.contains(&tab_id) || !suspendable {
+                v.set_low_memory(false);
+            } else if self.set.web_eco && tidy_done && warm_ready && self.tracker.can_trim(tab_id, now, policy.tab_trim_cooldown_secs) {
+                // Only set LOW after the single post-load tidy finishes AND the Warm grace window
+                // passes, respecting per-tab cooldown so quick tab switches never evict/re-fault.
+                v.set_low_memory(true);
+                self.tracker.mark_trimmed(tab_id, now);
             }
         }
         let o = self.omni_rect(r.right);
@@ -3461,18 +4144,18 @@ impl App {
         }
         // The words typed on one page do not search the other one.
         let page = self.tabs[active].page;
-        if self.seek_shown() && page != self.seek_page {
+        let seek = self.seek_shown();
+        if seek && page != self.seek_page {
             self.seek_page = page;
             self.clear_seek();
         }
         // While it is empty and not in use, the page draws a hint in its place.
-        let used = !self.seek.is_empty() || unsafe { GetFocus() } == self.seek_box;
-        let want = self.seek_shown() && used && !min && !intro;
-        let b = self.seek_rect();
-        let w = (b.right - b.left - self.s(80)).max(0);
-        let x = side_x(self.content.left + b.left + self.s(40), w, r.right);
+        let want = seek && !min && !intro && (!self.seek.is_empty() || unsafe { GetFocus() } == self.seek_box);
         unsafe {
-            if self.seek_shown() && !min {
+            if seek && !min {
+                let b = self.seek_rect();
+                let w = (b.right - b.left - self.s(80)).max(0);
+                let x = side_x(self.content.left + b.left + self.s(40), w, r.right);
                 let _ = SetWindowPos(self.seek_box, None, x, b.top + (b.bottom - b.top - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             if IsWindowVisible(self.seek_box).as_bool() != want && !min {
@@ -3868,6 +4551,15 @@ impl App {
                 let _ = ShowWindow(self.hwnd, how);
             },
             Hit::Meter => self.modals.push(Modal::Meter),
+            Hit::DouseBtn => self.handle(Ev::Douse),
+            Hit::EcoCycle => {
+                let next = match self.set.eco_mode {
+                    crate::sysmem::EcoMode::Performance => crate::sysmem::EcoMode::Balanced,
+                    crate::sysmem::EcoMode::Balanced => crate::sysmem::EcoMode::Extreme,
+                    crate::sysmem::EcoMode::Extreme => crate::sysmem::EcoMode::Performance,
+                };
+                self.handle(Ev::EcoMode(next));
+            }
             Hit::Burn => self.command(Cmd::Burn),
             Hit::Shield => self.handle(Ev::Section(ui::PRIVACY)),
             Hit::Nav(i) => {
@@ -3910,6 +4602,18 @@ impl App {
                     Some(Entry::Folder(i, _)) => self.handle(Ev::FolderAsk(self.marks[*i].folder.clone())),
                     _ => {}
                 },
+                Page::Memory => {
+                    if i < self.tabs.len() {
+                        let tid = self.tabs[i].id;
+                        if self.tabs[i].view.as_ref().is_some_and(|v| v.suspended) {
+                            self.activate(i);
+                        } else if self.tabs[i].can_sleep(&self.set.awake) {
+                            if let Some(v) = &mut self.tabs[i].view {
+                                v.suspend(tid);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             },
         }
@@ -3961,7 +4665,7 @@ impl App {
         match self.tabs[self.active].page {
             Page::History => self.history.len(),
             Page::Bookmarks => self.mark_rows().len(),
-            Page::Memory => self.mem.len(),
+            Page::Memory => self.tabs.len() + self.mem.len(),
             _ => 0,
         }
     }
@@ -3982,7 +4686,23 @@ impl App {
                     (self.marks[i].title.clone(), self.marks[i].url.clone(), place, true)
                 }
             },
-            _ => (tr(&self.mem[i].0).to_string(), String::new(), format!("{:.1} MB", self.mem[i].1 as f64 / 1048576.0), false),
+            _ => {
+                if i < self.tabs.len() {
+                    let t = &self.tabs[i];
+                    let (ws, com, shared) = self.tab_mem_info(i);
+                    let host = if t.page == Page::Web { host_of(&t.url) } else { "HYUN" };
+                    let share_note = if shared > 1 { format!(" · chung {shared} tab") } else { String::new() };
+                    let com_note = if com > 0 { format!(" · Commit {:.0} MB", com as f64 / 1048576.0) } else { String::new() };
+                    let sub = format!("{host}{com_note}{share_note}");
+                    let right = if ws > 0 { format!("{:.1} MB", ws as f64 / 1048576.0) } else if t.view.is_none() || t.page != Page::Web { "0.0 MB".into() } else { "—".into() };
+                    let act = t.can_sleep(&self.set.awake) || t.view.as_ref().is_some_and(|v| v.suspended);
+                    (t.label().to_string(), sub, right, act)
+                } else {
+                    let p = &self.mem[i - self.tabs.len()];
+                    let sub = format!("PID {} · Commit {:.1} MB", p.pid, p.commit as f64 / 1048576.0);
+                    (tr(&p.name).to_string(), sub, format!("{:.1} MB", p.priv_ws as f64 / 1048576.0), false)
+                }
+            }
         }
     }
 
@@ -4005,7 +4725,13 @@ impl App {
                     None => {}
                 }
             }
-            Page::Memory => self.entered_page(),
+            Page::Memory => {
+                if i < self.tabs.len() {
+                    self.activate(i);
+                } else {
+                    self.entered_page();
+                }
+            }
             _ => {}
         }
     }
@@ -4124,6 +4850,16 @@ fn run_modal(m: Modal) {
                 dispatch(Ev::ExportMarks(p));
             }
         }
+        Modal::BackupProfile => {
+            if let Some(p) = crate::save_backup_as(MAIN.get()) {
+                dispatch(Ev::BackupProfile(p));
+            }
+        }
+        Modal::RestoreProfile => {
+            if let Some(p) = crate::pick_backup(MAIN.get()) {
+                dispatch(Ev::RestoreProfile(p));
+            }
+        }
         Modal::SaveAs(s) => save_as(s),
         Modal::LoadCrx => {
             if let Some(p) = crate::pick_crx(MAIN.get()) {
@@ -4172,6 +4908,21 @@ pub fn release_downloads() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_only_for_active_web_tab() {
+        let mut session = Session::default();
+        assert!(!Startup::opens_web(Some(&session), None));
+        assert!(!Startup::opens_web(None, None));
+        assert!(Startup::opens_web(None, Some("https://example.org/")));
+        for url in ["madify://home", "https://example.org/"] {
+            session.tabs.push(SavedTab { url: url.into(), title: String::new(), pinned: false, group: 0 });
+        }
+        assert!(!Startup::opens_web(Some(&session), None));
+        session.active = usize::MAX;
+        assert!(Startup::opens_web(Some(&session), None));
+        assert!(!Startup::opens_web(Some(&session), Some("madify://history")));
+    }
 
     #[test]
     fn video_budget_follows_watch_navigation_and_never_interrupts_loading() {
@@ -4234,20 +4985,20 @@ mod tests {
         let start = Instant::now();
         let done = start + Duration::from_millis(50);
         t.tidied = Some(start);
-        t.after_collection(&set, start, done);
+        t.after_collection(&set, start, done, true);
         assert!(t.eco_since.is_none());
         t.shown = true;
-        t.after_collection(&set, done, done);
+        t.after_collection(&set, done, done, true);
         assert!(t.eco_since.is_none());
-        t.after_collection(&set, start, start + Duration::from_secs(3));
+        t.after_collection(&set, start, start + Duration::from_secs(3), true);
         assert!(t.eco_since.is_none());
-        t.after_collection(&set, start, done);
+        t.after_collection(&set, start, done, true);
         assert!(t.eco_active(&set, done));
         t.eco_since = None;
         t.seen = done;
-        t.after_collection(&set, start, done);
+        t.after_collection(&set, start, done, true);
         assert!(t.eco_since.is_none());
-        assert!(t.needs_reclaim(&set, done + Duration::from_secs(91)));
+        assert!(t.needs_reclaim(&set, done + Duration::from_secs(91), 90));
     }
 
     #[test]
@@ -4271,7 +5022,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_collection_skips_playback_even_when_youtube_is_muted() {
+    fn pressure_cleanup_skips_playback_even_when_youtube_is_muted() {
         let mut t = Tab::new(1, "https://example.org/", "", String::new(), None);
         assert!(!t.media_active());
         t.audio = true;
@@ -4284,6 +5035,100 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_trim_resumes_once_and_expires_on_tab_switch_or_timeout() {
+        let mut t = Tab::new(1, "https://example.org/", "", String::new(), None);
+        let set = Settings { web_eco: true, ..Settings::default() };
+        let start = Instant::now();
+        t.shown = true;
+        t.tidied = Some(start);
+        let tick = start + Duration::from_secs(5);
+        t.after_collection(&set, start, start, false);
+        t.finish_pending_trim(&set, tick, false);
+        assert!(t.trim_pending && t.eco_since.is_none());
+        t.finish_pending_trim(&set, tick, true);
+        assert!(!t.trim_pending && t.eco_active(&set, tick));
+        t.finish_pending_trim(&set, tick + Duration::from_secs(5), true);
+        assert_eq!(t.eco_since, Some(tick));
+        t.eco_since = None;
+        t.after_collection(&set, start, start, false);
+        t.finish_pending_trim(&set, start + Duration::from_secs(21), true);
+        assert!(!t.trim_pending && t.eco_since.is_none());
+        t.after_collection(&set, start, start, false);
+        t.seen = tick;
+        t.finish_pending_trim(&set, tick, true);
+        assert!(!t.trim_pending && t.eco_since.is_none());
+    }
+
+    #[test]
+    fn video_trim_is_idle_only_bounded_and_cancelled_on_change() {
+        let set = Settings { web_eco: true, eco_mode: crate::sysmem::EcoMode::Balanced, ..Settings::default() };
+        let normal = crate::sysmem::AdaptivePolicy::compute(
+            crate::sysmem::EcoMode::Balanced, crate::sysmem::PressureTier::Normal, crate::sysmem::SystemHealth::default(), 2, 200, 30, 0,
+        );
+        let abundant = crate::sysmem::AdaptivePolicy::compute(
+            crate::sysmem::EcoMode::Balanced, crate::sysmem::PressureTier::Abundant, crate::sysmem::SystemHealth::default(), 2, 200, 30, 0,
+        );
+        let mut t = Tab::new(1, "https://www.youtube.com/watch?v=test", "", String::new(), None);
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        t.shown = true;
+        t.tidied = Some(start);
+        t.after_collection(&set, start, start, true);
+        assert!(!t.finish_video_startup(&set, at(4), 240, true, &normal));
+        assert!(!t.finish_video_startup(&set, at(8), 230, true, &normal));
+        assert!(!t.finish_video_startup(&set, at(12), 290, false, &normal));
+        assert_eq!(t.eco_since, Some(start));
+        assert!(t.finish_video_startup(&set, at(15), 290, true, &normal));
+        assert_eq!(t.eco_since, Some(at(15)));
+        // Steady-state cooldown in Normal tier (34s): must not re-trigger early.
+        assert!(!t.finish_video_startup(&set, at(20), 250, true, &normal));
+        assert!(!t.finish_video_startup(&set, at(48), 340, true, &normal));
+        assert_eq!(t.eco_since, Some(at(15)));
+        // After 34s cooldown and >= 34 MiB rebound while idle, triggers one gentle trim.
+        assert!(t.finish_video_startup(&set, at(49), 340, true, &normal));
+        assert_eq!(t.eco_since, Some(at(49)));
+        // Abundant tier enforces 42s cooldown and >= 275 MiB floor to avoid sawtooth faults.
+        assert!(!t.finish_video_startup(&set, at(54), 240, true, &abundant));
+        assert!(!t.finish_video_startup(&set, at(90), 340, true, &abundant));
+        assert!(t.finish_video_startup(&set, at(91), 340, true, &abundant));
+        for reason in 0..4 {
+            t.seen = start;
+            t.pip = false;
+            t.downloads = 0;
+            t.url = "https://www.youtube.com/watch?v=test".into();
+            t.after_collection(&set, start, start, true);
+            t.finish_video_startup(&set, at(4), 220, true, &normal);
+            match reason {
+                0 => t.seen = at(5),
+                1 => t.pip = true,
+                2 => t.downloads = 1,
+                _ => t.url = "https://example.org/".into(),
+            }
+            assert!(!t.finish_video_startup(&set, at(10), 390, true, &normal));
+            assert!(t.video_floor_mb.is_none());
+            assert_eq!(t.eco_since, Some(start));
+        }
+    }
+
+    #[test]
+    fn video_gets_post_load_trim_but_no_pressure_cleanup() {
+        let mut t = Tab::new(1, "https://www.youtube.com/watch?v=test", "", String::new(), None);
+        let set = Settings { web_eco: true, ..Settings::default() };
+        let start = Instant::now();
+        let done = start + Duration::from_millis(50);
+        t.shown = true;
+        t.tidied = Some(start);
+        t.after_collection(&set, start, done, true);
+        assert!(t.eco_active(&set, done));
+        assert!(!t.eco_active(&set, done + Duration::from_secs(2)));
+        assert!(!t.needs_reclaim(&set, start + Duration::from_secs(100), 90));
+        t.eco_since = None;
+        t.pip = true;
+        t.after_collection(&set, start, done, true);
+        assert!(t.eco_since.is_none());
+    }
+
+    #[test]
     fn pressure_cleanup_respects_cooldown_and_media() {
         let mut t = Tab::new(1, "https://example.org/", "", String::new(), None);
         let set = Settings { web_eco: true, ..Settings::default() };
@@ -4291,36 +5136,58 @@ mod tests {
         t.tidied = Some(now);
         t.shown = true;
         let due = now + Duration::from_secs(90);
-        assert!(!t.needs_reclaim(&set, now));
-        assert!(t.needs_reclaim(&set, due));
+        assert!(!t.needs_reclaim(&set, now, 90));
+        assert!(t.needs_reclaim(&set, due, 90));
         t.audio = true;
-        assert!(!t.needs_reclaim(&set, due));
+        assert!(!t.needs_reclaim(&set, due, 90));
         t.audio = false;
         t.pip = true;
-        assert!(!t.needs_reclaim(&set, due));
+        assert!(!t.needs_reclaim(&set, due, 90));
         t.pip = false;
         t.tidied = Some(due);
-        assert!(!t.needs_reclaim(&set, due));
+        assert!(!t.needs_reclaim(&set, due, 90));
     }
 
     #[test]
-    fn only_the_last_tab_stays_warm_until_the_deadline() {
-        let mut recent = RecentTab::default();
+    fn p0_protected_tabs_are_never_suspended_or_discarded() {
+        let mut tab = Tab::new(1, "https://docs.example.com/edit", "", String::new(), None);
+        assert!(tab.can_suspend(&[]) && tab.can_discard(&[]));
+        // Dirty form / contenteditable / email draft on main frame: never suspend, never discard.
+        tab.apply_protect(crate::sysmem::TabProtect::from_mask(crate::sysmem::TabProtect::DIRTY), None);
+        assert!(!tab.can_suspend(&[]) && !tab.can_discard(&[]));
+        tab.apply_protect(crate::sysmem::TabProtect::default(), None);
+        // Independent per-iframe tracking: two iframes (fid=10 call, fid=20 dirty).
+        tab.apply_protect(crate::sysmem::TabProtect::from_mask(crate::sysmem::TabProtect::CALL), Some(10));
+        tab.apply_protect(crate::sysmem::TabProtect::from_mask(crate::sysmem::TabProtect::DIRTY), Some(20));
+        // Main frame sending mask 0 must NOT overwrite either iframe.
+        tab.apply_protect(crate::sysmem::TabProtect::default(), None);
+        assert!(!tab.can_suspend(&[]) && tab.protect().call && tab.protect().dirty);
+        // Ending call in iframe 10 clears CALL immediately while preserving iframe 20's DIRTY.
+        tab.apply_protect(crate::sysmem::TabProtect::default(), Some(10));
+        assert!(!tab.protect().call && tab.protect().dirty && !tab.can_suspend(&[]));
+        // Destroying/navigating iframe 20 releases protection immediately without main-frame nav.
+        tab.apply_protect(crate::sysmem::TabProtect::default(), Some(20));
+        assert!(tab.can_suspend(&[]) && tab.can_discard(&[]));
+        // File upload in progress: never suspend, never discard, never eco-trim.
+        tab.apply_protect(crate::sysmem::TabProtect::from_mask(crate::sysmem::TabProtect::UPLOADING), None);
+        let set = Settings { web_eco: true, ..Settings::default() };
+        assert!(!tab.can_suspend(&[]) && !tab.can_discard(&[]) && !tab.eco_allowed(&set));
+        tab.clear_protect();
+        // Active WebRTC / camera / microphone call: never suspend, never discard, never eco-trim.
+        tab.apply_protect(crate::sysmem::TabProtect::from_mask(crate::sysmem::TabProtect::CALL), Some(30));
+        assert!(!tab.can_suspend(&[]) && !tab.can_discard(&[]) && !tab.eco_allowed(&set) && tab.media_active());
+        tab.clear_protect();
+        // Active video playback (even muted): never discard, media_active true.
+        tab.apply_protect(crate::sysmem::TabProtect::from_mask(crate::sysmem::TabProtect::VIDEO), None);
+        assert!(!tab.can_discard(&[]) && tab.media_active());
+        tab.clear_protect();
+        // Tidying lock expires cleanly after 10s so a dropped CDP callback cannot wedge a tab.
         let now = Instant::now();
-        assert_eq!(recent.keep(now, false), None);
-        recent.remember(7, now);
-        recent.remember(11, now + Duration::from_secs(1));
-        assert_eq!(recent.keep(now + RecentTab::GRACE, false), Some(11));
-        assert_eq!(recent.keep(now + RecentTab::GRACE + Duration::from_secs(1), false), None);
-    }
-
-    #[test]
-    fn pressure_cancels_the_grace_period() {
-        let mut recent = RecentTab::default();
-        let now = Instant::now();
-        recent.remember(2, now);
-        assert_eq!(recent.keep(now, true), None);
-        assert_eq!(recent.keep(now, false), None);
+        tab.tidying = Some(now);
+        assert!(tab.tidy_in_flight(now + Duration::from_secs(5)));
+        assert!(!tab.tidy_in_flight(now + Duration::from_secs(11)));
+        // Exception site / pinned / audio / PiP / download / loading: all protected.
+        assert!(!tab.can_suspend(&["example.com".into()]) && !tab.can_discard(&["example.com".into()]));
     }
 
     #[test]

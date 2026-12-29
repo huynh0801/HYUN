@@ -95,6 +95,22 @@ fn network_rules(sites: &Sites) -> Vec<Value> {
 /// Always derive exclusions from the pristine manifest, so going back to green
 /// restores both the network rules and cosmetic filtering.
 pub fn configure(home: &Path, sites: &Sites) -> Option<bool> {
+    // Clean up any legacy staged marker from older previews and regenerate full manifest if present.
+    let legacy_staged = home.join("staged");
+    let was_staged = legacy_staged.exists();
+    if was_staged {
+        let _ = std::fs::remove_file(&legacy_staged);
+    }
+    // Fast path on warm start or fresh unpack when there are no site exceptions.
+    if !was_staged && sites.is_empty() && home.join("manifest.json").is_file() {
+        let ex_path = home.join("exceptions.json");
+        if std::fs::read(&ex_path).ok().as_deref() == Some(b"[]") {
+            return Some(false);
+        }
+        if !ex_path.exists() {
+            return std::fs::write(&ex_path, b"[]").ok().map(|_| false);
+        }
+    }
     let mut manifest: Value = store::load(home, "base-manifest.json")?;
     let rules = network_rules(sites);
     if !rules.is_empty() {

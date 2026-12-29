@@ -17,6 +17,9 @@ use windows::Win32::System::Threading::*;
 
 thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
+    /// Activated automatically if WebView2 DNR extension registration fails after retry,
+    /// enabling full in-memory EasyList/EasyPrivacy domain filtering (`hosts.txt`).
+    pub static DNR_FALLBACK: Cell<bool> = const { Cell::new(false) };
     /// Dark theme, and the background color before the first page appears.
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
     /// Media waits for the user to touch the page (see `STILL_JS`).
@@ -73,11 +76,55 @@ pub fn stream_bytes(s: &IStream) -> Vec<u8> {
     out
 }
 
+/// Only read ahead. Profile changes, locking and WebView2 creation stay on the UI thread.
+type PendingRead = std::thread::JoinHandle<Option<(std::time::SystemTime, Vec<u8>)>>;
+
+#[derive(Default)]
+pub struct ProfileReads {
+    state: Option<PendingRead>,
+    prefs: Option<PendingRead>,
+}
+
+impl ProfileReads {
+    pub fn start(dir: &Path) -> Self {
+        let root = dir.join("mesin").join("EBWebView");
+        let read = |path: PathBuf| std::thread::Builder::new().spawn(move || {
+            let modified = path.metadata().ok()?.modified().ok()?;
+            Some((modified, std::fs::read(path).ok()?))
+        }).ok();
+        Self {
+            state: read(root.join("Local State")),
+            prefs: if root.join("lockfile").exists() { None } else { read(root.join("Default").join("Preferences")) },
+        }
+    }
+}
+
+fn read_profile(file: &Path, pending: Option<PendingRead>) -> std::io::Result<Vec<u8>> {
+    if let Some((modified, bytes)) = pending.and_then(|p| p.join().ok().flatten()) {
+        if file.metadata().is_ok_and(|m| m.len() == bytes.len() as u64 && m.modified().ok() == Some(modified)) {
+            return Ok(bytes);
+        }
+    }
+    std::fs::read(file)
+}
+
+#[test]
+fn stale_profile_snapshot_is_ignored() {
+    let path = std::env::temp_dir().join(format!("hyun-prefs-{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"new").unwrap();
+    drop(file);
+    let pending = std::thread::spawn(|| Some((std::time::UNIX_EPOCH, b"old".to_vec())));
+    let result = read_profile(&path, Some(pending));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(result.unwrap(), b"new");
+}
+
 /// The engine reads the DNS choice from its "Local State" file at startup, so it is written before that. The file
 /// is only touched when the choice really changed and the old engine has completely stopped.
-fn write_dns(root: &Path, url: &str) -> bool {
+fn write_dns(root: &Path, url: &str, state: Option<PendingRead>) -> bool {
     let file = root.join("Local State");
-    let old: Option<serde_json::Value> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let old: Option<serde_json::Value> = read_profile(&file, state).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if old.is_none() && url.is_empty() {
         return true;
     }
@@ -130,18 +177,24 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
 
 /// `grab`: id of the extension allowed to capture tab audio, or empty. The engine accepts only one.
 /// `lean`: do not store the web cache on disk. `soft`: draw without the graphics card.
-pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool, soft: bool) -> Res<()> {
-    if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
+pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool, soft: bool, profile: Option<ProfileReads>) -> Res<()> {
+    let root = dir.join("mesin").join("EBWebView");
+    let ProfileReads { state, prefs } = profile.unwrap_or_default();
+    if write_dns(&root, dns, state) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     }
-    crate::inspeksi::prepare(&dir.join("mesin").join("EBWebView"));
+    crate::inspeksi::prepare(&root, |file| read_profile(file, prefs));
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         // The disk cache is limited to 100 MB; tabs from the same site share one process.
-        // BackForwardCache: Back/Forward shows a page still intact in memory, without reloading. Limited to two
-        // pages per tab for three minutes to keep RAM use low.
-        // mse-*: at most 60 MB of already played video is kept, instead of 150 MB.
-        let mut args = "--process-per-site --mse-video-buffer-size-limit-mb=60 --mse-audio-buffer-size-limit-mb=6 --disable-features=msWebOOUI,msPdfOOUI --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string();
+        // BackForwardCache: Back/Forward shows a page still intact in memory, without reloading.
+        // Engine limits adapt at environment creation time to the host's physical RAM and CPU cores.
+        // Never disable component updates, background networking, sandbox, or site isolation.
+        let prof = crate::sysmem::EngineProfile::for_system(crate::sysmem::SystemHealth::sample());
+        let mut args = format!(
+            "--process-per-site --mse-video-buffer-size-limit-mb={} --mse-audio-buffer-size-limit-mb={} --num-raster-threads={} --disable-domain-reliability --no-pings --disable-features=msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/{}/foreground_cache_size/{},BackForwardCacheTimeToLiveControl:time_to_live_seconds/{}",
+            prof.mse_video_mb, prof.mse_audio_mb, prof.raster_threads, prof.bfcache_size, prof.bfcache_size, prof.bfcache_ttl_secs
+        );
         if let Ok(extra) = std::env::var("MADIFY_ARGS") {
             args = extra; // for comparing engine settings
         }
@@ -543,11 +596,37 @@ fn listen_status_is_data_only() {
     }
 }
 
+/// Parse the 4-bit boolean tab-protection mask sent by `PROTECT_JS`.
+/// Never accepts strings, text, or arbitrary payloads.
+pub fn protect_mask(msg: &str) -> Option<u8> {
+    if msg.len() >= 40 || !msg.contains("\"__hyunProtect\"") {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(msg).ok()?;
+    let n = json.get("__hyunProtect")?.as_u64()?;
+    (n <= 15).then_some(n as u8)
+}
+
+#[test]
+fn protect_mask_is_strictly_4bit_boolean_data() {
+    assert_eq!(protect_mask(r#"{"__hyunProtect":0}"#), Some(0));
+    assert_eq!(protect_mask(r#"{"__hyunProtect":15}"#), Some(15));
+    for bad in [
+        r#"{"__hyunProtect":16}"#,
+        r#"{"__hyunProtect":"secret"}"#,
+        r#"{"__hyunProtect":-1}"#,
+        "null",
+    ] {
+        assert_eq!(protect_mask(bad), None);
+    }
+}
+
 pub struct View {
     pub listen: Listen,
     ctl: ICoreWebView2Controller,
     web: ICoreWebView2,
     pub suspended: bool,
+    pub suspending: bool,
     low_memory: bool,
     // Hidden controllers retain their size. Skip redundant COM calls on tab switches.
     bounds: Cell<Option<RECT>>,
@@ -653,8 +732,18 @@ impl View {
     }
 
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
+        Self::new_with_shield(ctl, env, id, None)
+    }
+
+    pub fn new_with_shield(ctl: ICoreWebView2Controller, env: &Env, id: u64, shield_dir: Option<&Path>) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, listen: Listen::Fresh, suspended: false, low_memory: false, bounds: Cell::new(None), armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), shield: Default::default(), unlit: Default::default(), ours: Default::default() };
+        let v = Self { ctl, web, listen: Listen::Fresh, suspended: false, suspending: false, low_memory: false, bounds: Cell::new(None), armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), shield: Default::default(), unlit: Default::default(), ours: Default::default() };
+        // Start cold-profile DNR extension registration before registering filters and startup scripts
+        // so Chromium parses ads.json in parallel with View::hook and View::identity while still
+        // guaranteeing Ev::ShieldFirst completes before the first navigation.
+        if let Some(dir) = shield_dir {
+            v.refresh_shield(dir, Some(id));
+        }
         v.hook(env, id)?;
         let _ = v.identity();
         if id != POP_ID && TR_CFG.with(|c| c.borrow().1) {
@@ -839,28 +928,43 @@ impl View {
             let pressed = behind.clone();
             // When Ctrl+S was last pressed on this page. A message from the page alone does not open the dialog.
             let saving: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
+            // Burst limiter for forced cross-site new-tab spam (event-driven, zero polling).
+            let last_popup: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
             web.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |w, a| {
                     let Some(a) = a else { return Ok(()) };
                     if !flag(|p| a.IsUserInitiated(p)) {
                         return a.SetHandled(true); // pop-up without a click: block
                     }
+                    let has_size = a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p)));
+                    let back = id != POP_ID && behind.get().is_some_and(|t| t.elapsed().as_secs() < 5);
                     if let (Some(w), true) = (w, ADBLOCK.get()) {
                         let (to, from) = (read(|p| a.Uri(p)), read(|p| w.Source(p)));
-                        if crate::shield::mode(&from) != crate::shield::Mode::Off &&
-                            (crate::blocker::is_ad_page(&to, &from, true) || crate::blocker::bet_popup(&to, &from)) {
-                            BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
-                            return a.SetHandled(true);
+                        if crate::shield::mode(&from) != crate::shield::Mode::Off {
+                            if crate::blocker::should_block_new_window(&to, &from, has_size) {
+                                BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                                return a.SetHandled(true);
+                            }
+                            let cross_site = !from.is_empty()
+                                && !to.is_empty()
+                                && crate::store::host_of(&to).to_ascii_lowercase() != crate::store::host_of(&from).to_ascii_lowercase();
+                            if cross_site && !has_size && !back {
+                                let now = std::time::Instant::now();
+                                if last_popup.get().is_some_and(|t| now.duration_since(t).as_millis() < 800) {
+                                    BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                                    return a.SetHandled(true);
+                                }
+                                last_popup.set(Some(now));
+                            }
                         }
                     }
                     // Windows with a specific size (such as Google sign-in) need window.opener, so let WebView2
                     // open them as real windows.
-                    if a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p))) {
+                    if has_size {
                         return Ok(());
                     }
                     a.SetHandled(true)?;
                     let u = read(|p| a.Uri(p));
-                    let back = id != POP_ID && behind.get().is_some_and(|t| t.elapsed().as_secs() < 5);
                     post(if back { Ev::OpenBack(id, u.into()) } else { Ev::OpenTab(id, u) });
                     Ok(())
                 })),
@@ -976,7 +1080,8 @@ impl View {
                 }
             }
             // Frames from other sites are only covered by the newer kind of filter.
-            let watch = |pattern: PCWSTR, what| match web.cast::<ICoreWebView2_22>() {
+            let web22 = web.cast::<ICoreWebView2_22>();
+            let watch = |pattern: PCWSTR, what| match &web22 {
                 Ok(w) => w.AddWebResourceRequestedFilterWithRequestSourceKinds(pattern, what, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL),
                 Err(_) => web.AddWebResourceRequestedFilter(pattern, what),
             };
@@ -996,9 +1101,16 @@ impl View {
                 watch(windows::core::w!("*.m3u8*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
             }
             let private = web.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).is_ok_and(|p| flag(|b| p.IsInPrivateModeEnabled(b)));
-            if private {
-                // The ad blocker package does not run here, so these requests are checked one by one.
-                for what in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST] {
+            if private || DNR_FALLBACK.get() {
+                // In private mode (or when DNR fails), requests are checked against the full in-memory domain list.
+                for what in [
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+                ] {
                     watch(windows::core::w!("*"), what)?;
                 }
             }
@@ -1034,7 +1146,7 @@ impl View {
                     if !filter && script && crate::shield::mode(&page) == crate::shield::Mode::Popups && is_ad_script(&url, &page) {
                         found.set(true);
                     }
-                    if filter && (ad_script || is_blocked(&url) || private && crate::blocker::is_ad_request(&url, &page)) {
+                    if filter && (ad_script || is_blocked(&url) || (private || DNR_FALLBACK.get()) && crate::blocker::is_ad_request(&url, &page)) {
                         let r = env.CreateWebResourceResponse(
                             None,
                             403,
@@ -1066,19 +1178,39 @@ impl View {
                 t,
             )?;
             if id != POP_ID {
-                // Links inside a frame: its messages do not reach the page's own handler.
+                // Links & protection state inside each child iframe: tracked independently by a
+                // unique Rust-assigned frame ID and automatically cleared on frame navigation or destruction.
                 if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
+                    static NEXT_FID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                     let (pressed, saving) = (pressed.clone(), saving.clone());
                     w4.add_FrameCreated(
                         &FrameCreatedEventHandler::create(Box::new(move |_, a| {
                             let Some(a) = a else { return Ok(()) };
-                            let (f, pressed) = (a.Frame()?.cast::<ICoreWebView2Frame2>()?, pressed.clone());
+                            let frame = a.Frame()?;
+                            let fid = NEXT_FID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = frame.add_Destroyed(
+                                &FrameDestroyedEventHandler::create(Box::new(move |_, _| {
+                                    post(Ev::Protect(id, 0, Some(fid)));
+                                    Ok(())
+                                })),
+                                &mut 0,
+                            );
+                            let (f, pressed) = (frame.cast::<ICoreWebView2Frame2>()?, pressed.clone());
+                            let _ = f.add_NavigationStarting(
+                                &FrameNavigationStartingEventHandler::create(Box::new(move |_, _| {
+                                    post(Ev::Protect(id, 0, Some(fid)));
+                                    Ok(())
+                                })),
+                                &mut 0,
+                            );
                             let saving = saving.clone();
                             f.add_WebMessageReceived(
                                 &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, a| {
                                     let msg = a.map(|a| read(|p| a.WebMessageAsJson(p))).unwrap_or_default();
                                     if msg.len() < 40 && msg.contains("\"__madify_back\"") {
                                         pressed.set(msg.contains('1').then(std::time::Instant::now));
+                                    } else if let Some(mask) = protect_mask(&msg) {
+                                        post(Ev::Protect(id, mask, Some(fid)));
                                     }
                                     save_asked(&msg, &saving);
                                     Ok(())
@@ -1110,6 +1242,8 @@ impl View {
                             }
                         } else if msg.len() < 1_000_000 && msg.contains("\"__madify_tr\"") {
                             post(Ev::TrReq(id, msg));
+                        } else if let Some(mask) = protect_mask(&msg) {
+                            post(Ev::Protect(id, mask, None));
                         } else if msg.len() < 40 && msg.contains("\"__madify_back\"") {
                             pressed.set(msg.contains('1').then(std::time::Instant::now));
                         } else {
@@ -1196,19 +1330,25 @@ impl View {
                 ])
             };
             let me = env!("CARGO_PKG_VERSION");
-            // Cross-site frames run in another process, out of reach of the replacement below.
+            // Combine unconditional document-created scripts into a single COM registration
+            // to eliminate 4 extra IPC round-trips on every new tab and startup.
             let fix = BRANDS_JS.replace("$FULL", me).replace("$MAJOR", me.split('.').next().unwrap_or("1"));
-            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-            self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(fix), &done)?;
-            // Chrome Web Store: remove the "switch to Chrome" pitches so that Madify's own flow is what shows.
-            let d3 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-            self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(STOREFIX), &d3)?;
-            let d5 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-            self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(format!("{BEHIND_JS};{KEYS_JS}")), &d5)?;
+            let mut boot = String::with_capacity(fix.len() + STOREFIX.len() + BEHIND_JS.len() + KEYS_JS.len() + PROTECT_JS.len() + NOTE_JS.len() + 16);
+            boot.push_str(&fix);
+            boot.push(';');
+            boot.push_str(STOREFIX);
+            boot.push(';');
+            boot.push_str(BEHIND_JS);
+            boot.push(';');
+            boot.push_str(KEYS_JS);
+            boot.push(';');
+            boot.push_str(PROTECT_JS);
             if self.web.cast::<ICoreWebView2_24>().is_ok() {
-                let d6 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(NOTE_JS), &d6)?;
+                boot.push(';');
+                boot.push_str(NOTE_JS);
             }
+            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+            self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(boot), &done)?;
             // Ad cleanup for YouTube and Spotify, part of the ad blocker.
             self.shield_script();
             let meta = serde_json::json!({
@@ -1274,8 +1414,25 @@ impl View {
         self.swap_script(&self.shield, js, || {});
     }
 
+    /// Arm full in-memory EasyList/EasyPrivacy (`hosts.txt`) filtering on this WebView when DNR fails.
+    pub fn arm_fallback_filter(&self) {
+        DNR_FALLBACK.set(true);
+        unsafe {
+            for what in [
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+            ] {
+                let _ = self.web.AddWebResourceRequestedFilter(windows::core::w!("*"), what);
+            }
+        }
+    }
+
     pub fn refresh_shield(&self, dir: &Path, first: Option<u64>) {
-        let notify = move |ok| post(match first { Some(id) => Ev::ShieldFirst(id), None => Ev::ShieldReady(ok) });
+        let notify = move |ok| post(match first { Some(id) => Ev::ShieldFirst(id, ok), None => Ev::ShieldReady(ok) });
         let start = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() })
             .and_then(|p| p.cast::<ICoreWebView2Profile7>()).and_then(|p| {
                 let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
@@ -1356,6 +1513,15 @@ impl View {
         let _ = unsafe { self.web.BrowserProcessId(&mut pid) };
         pid
     }
+    /// Main-frame identifier of this WebView2 instance, used with `GetProcessExtendedInfos`
+    /// to resolve the tab's true renderer process PID (instead of `BrowserProcessId`).
+    pub fn frame_id(&self) -> u32 {
+        let mut fid = 0;
+        if let Ok(w20) = self.web.cast::<ICoreWebView2_20>() {
+            let _ = unsafe { w20.FrameId(&mut fid) };
+        }
+        fid
+    }
     // The native menu is the only caller that requests a selector. Never accept
     // persistence commands through WebMessageReceived from arbitrary documents.
     pub fn run_element_script(&self, js: &str, pick: Option<(u64, String)>) {
@@ -1401,17 +1567,34 @@ impl View {
     }
     pub fn show(&mut self, on: bool) {
         unsafe {
-            if on {
+            if on && (self.suspended || self.suspending) {
+                // For suspended tabs, restore normal memory target BEFORE resuming & painting
+                // so WebView2 resumes at full priority without stalling behind LOW-target throttling.
                 self.set_low_memory(false);
-            }
-            if on && self.suspended {
                 if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
                     let _ = w.Resume();
                 }
                 self.suspended = false;
+                self.suspending = false;
+                let _ = self.ctl.SetIsVisible(true);
+                return;
             }
             let _ = self.ctl.SetIsVisible(on);
+            // Present non-suspended frames first, then restore normal memory target.
+            if on {
+                self.set_low_memory(false);
+            }
         }
+    }
+    /// Immediately undo a completed `TrySuspend` if the tab became visible or protected while it was in flight.
+    pub fn resume_if_needed(&mut self) {
+        unsafe {
+            if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
+                let _ = w.Resume();
+            }
+        }
+        self.suspended = false;
+        self.suspending = false;
     }
     /// A low target keeps scripts running. Only switch when the tab changes state.
     pub fn set_low_memory(&mut self, low: bool) {
@@ -1426,18 +1609,27 @@ impl View {
         }
     }
     /// Freeze the page's scripts and timers, then ask the engine to release memory.
-    pub fn suspend(&mut self) {
+    /// Actual `suspended` state is confirmed asynchronously via `Ev::Suspended(id, ok)`.
+    pub fn suspend(&mut self, id: u64) {
+        if self.suspended || self.suspending {
+            return;
+        }
         unsafe {
             if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                let h = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.suspended = w.TrySuspend(&h).is_ok();
+                let h = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+                    post(Ev::Suspended(id, hr.is_ok() && ok));
+                    Ok(())
+                }));
+                if w.TrySuspend(&h).is_ok() {
+                    self.suspending = true;
+                }
             }
             self.set_low_memory(true);
         }
     }
-    /// Discard script memory left over from loading the page. The web engine puts this off for quite a while; on
-    /// YouTube the leftovers are about 60 MB.
-    pub fn tidy(&self, after: Option<(u64, std::time::Instant)>) {
+    /// Discard script memory left over from loading the page. Returns `true` if the async CDP
+    /// request was queued (so `Ev::HeapCleaned` will follow when `after.is_some()`).
+    pub fn tidy(&self, after: Option<(u64, std::time::Instant)>) -> bool {
         let after = Cell::new(after);
         let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
             if let Some((id, started)) = after.take() {
@@ -1445,7 +1637,7 @@ impl View {
             }
             Ok(())
         }));
-        let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("HeapProfiler.collectGarbage"), windows::core::w!("{}"), &done) };
+        unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("HeapProfiler.collectGarbage"), windows::core::w!("{}"), &done) }.is_ok()
     }
     pub fn mute(&self, on: bool) {
         if let Ok(w) = self.web.cast::<ICoreWebView2_8>() {
@@ -1935,19 +2127,27 @@ var mount=function(){try{if(sheet){var l=document.adoptedStyleSheets;if(l.indexO
 try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
- var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
-  if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();}
+ var adTimer=0,obs=null;
+ var skip=function(){try{if(document.hidden)return;mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
+  if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();if(!adTimer)adTimer=setInterval(skip,250);}
+  else if(adTimer){clearInterval(adTimer);adTimer=0;}
   var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
- setInterval(skip,250);
-}else{setInterval(mount,1500);}
+ var attach=function(){try{var p=document.querySelector(".html5-video-player");if(p&&!obs){obs=new MutationObserver(skip);obs.observe(p,{attributes:true,attributeFilter:["class"]});skip();return true;}}catch(e){}return false;};
+ document.addEventListener("DOMContentLoaded",function(){if(!attach()){var tries=0,t=setInterval(function(){if(attach()||++tries>20)clearInterval(t);},500);}});
+ document.addEventListener("yt-navigate-finish",function(){mount();if(!obs)attach();skip();});
+ document.addEventListener("visibilitychange",function(){if(document.hidden&&adTimer){clearInterval(adTimer);adTimer=0;}else if(!document.hidden){mount();skip();}});
+}else{
+ // Adopted stylesheets persist without periodic polling; remount only on visibility change.
+ document.addEventListener("visibilitychange",function(){if(!document.hidden)mount();});
+}
 }catch(e){}})()"#;
 
 /// Removes the "turn off your ad blocker" layer that covers a page. Only a short layer that floats over the middle of
 /// the window and says so is touched, and only in the first half minute. Then the page can be scrolled and read again.
 const WALL_JS: &str = r#"(()=>{if(top!==self||!/^https?:$/.test(location.protocol))return;
 const says=t=>t.length<900&&/ad[\s-]?block|pemblokir iklan/i.test(t)&&/disabl|turn(ed|ing)? off|allow|whitelist|enabled|detect|matikan|nonaktif|izinkan/i.test(t);
-let n=0,opened=false;
-const look=()=>{try{
+let n=0,opened=false,timer=0;
+const look=()=>{if(document.hidden)return;try{
 const W=innerWidth,H=innerHeight;
 for(let i=0;i<4;i++){
 let e=document.elementFromPoint(W/2,H/2),layer=null;
@@ -1958,8 +2158,9 @@ if(!says(t)&&!(opened&&!t&&b.width>=W*.9&&b.height>=H*.9&&!layer.querySelector('
 layer.style.setProperty('display','none','important');opened=true}
 if(opened&&!document.getElementById('mad-open')){const s=document.createElement('style');s.id='mad-open';
 s.textContent='html,body{overflow:auto!important}body,body>*{filter:none!important}';document.head.appendChild(s)}
-}catch(e){}if(++n<30)setTimeout(look,1000)};
-addEventListener('DOMContentLoaded',()=>setTimeout(look,300))})()"#;
+}catch(e){}if(++n<30)timer=setTimeout(look,1000);else document.removeEventListener("visibilitychange",resume)};
+const resume=()=>{clearTimeout(timer);if(!document.hidden)timer=setTimeout(look,300)};
+addEventListener('DOMContentLoaded',()=>{document.addEventListener("visibilitychange",resume);resume()},{once:true})})()"#;
 
 /// The engine reports only notifications made by the page. Pages that ask their service worker to show one get the same
 /// kind, so that it reaches Windows as well.
@@ -1971,36 +2172,105 @@ mine.add(n);n.addEventListener('show',()=>ok());n.addEventListener('error',()=>{
 n.addEventListener('close',()=>mine.delete(n))})};
 P.getNotifications=async function getNotifications(f){const all=await list.apply(this,arguments);return all.concat([...mine].filter(n=>!f||!f.tag||n.tag===f.tag))}})()"#;
 
-// Keep real links, middle-click and Ctrl+click working. An ad script can
-// borrow a click on the page, so user activation alone is not sufficient.
+// Event-driven anti-popunder guard (zero polling, zero MutationObserver).
+// Blocks click-borrowed `window.open`, detached/synthetic `<a target="_blank">.click()`,
+// hidden `<form target="_blank">.submit()`, and invisible clickjack overlays while preserving
+// real links, OAuth/sign-in dialogs (sized popups on interactive buttons), and file downloads.
 const POPUP_GUARD: &str = r#"(()=>{
     const open = window.open;
-    // A navigation can inherit transient activation. Require an interaction
-    // in this document before allowing a script-created window in full mode.
-    let until = -1;
-    function interacted(e) {
-        if (e.isTrusted) until = performance.now() + 2500;
-    }
-    if (mode !== "popups") {
-        for (const type of ["pointerdown", "keydown", "click"]) addEventListener(type, interacted, true);
-    }
-    const allowDialog = () => mode !== "popups" && performance.now() <= until && navigator.userActivation?.isActive;
-    window.open = function(url, target, ...args) {
-        if (/^_(self|top|parent)$/i.test(target)) return open.call(window, url, target, ...args);
-        // In full mode permit ordinary user-initiated dialogs (e.g. sign-in).
-        if (allowDialog()) return open.call(window, url, target, ...args);
-        const e = window.event;
-        const link = e?.isTrusted && e.type === 'click' && e.target?.closest?.('a[href],area[href]');
-        if (!link) return null;
-        try { if (new URL(url, document.baseURI).href !== link.href) return null; }
-        catch { return null; }
-        return open.call(window, url, target, ...args);
+    let lastTs = -1, lastEl = null;
+    const isSelfTarget = t => /^_(self|top|parent)$/i.test(String(t || '').trim());
+    const isLinkNewTab = t => { const s = String(t || '').trim(); return !!s && !isSelfTarget(s); };
+    const hasDialogFeatures = f => /\b(?:width|height|popup)\s*=/i.test(String(f || ''));
+    const isControl = el => !!el?.closest?.('a[href],area[href],button,[role="button"],input[type="button"],input[type="submit"],[role="menuitem"]');
+    const resolveUrl = u => { try { return new URL(String(u || ''), document.baseURI); } catch { return null; } };
+    const isSameOrigin = u => { const r = resolveUrl(u); return !!r && (r.protocol === 'http:' || r.protocol === 'https:') && r.origin === location.origin; };
+    const isBlankOrJs = u => { const s = String(u == null ? '' : u).trim(); return !s || /^about:blank$/i.test(s) || /^javascript:/i.test(s); };
+    const isRedirectPath = u => { const r = resolveUrl(u); return !!r && /\/(?:out|go|click|redirect|aff|pop|ads?)(?:\/|\?|$)/i.test(r.pathname); };
+    const isTransparentBg = bg => !bg || bg === 'transparent' || /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)$/i.test(bg);
+    const isClickjackOverlay = link => {
+        if (!link || typeof getComputedStyle !== 'function') return false;
+        try {
+            const cs = getComputedStyle(link);
+            if (parseFloat(cs.opacity) < 0.08 || cs.visibility === 'hidden') return true;
+            if (cs.position === 'fixed' || cs.position === 'absolute') {
+                const r = typeof link.getBoundingClientRect === 'function' ? link.getBoundingClientRect() : null;
+                if (!r) return false;
+                const noContent = (!link.querySelector || !link.querySelector('img,svg,picture,canvas')) && (link.textContent || '').trim().length < 3;
+                const clearBg = (!cs.backgroundImage || cs.backgroundImage === 'none') && isTransparentBg(cs.backgroundColor);
+                const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+                const huge = (r.width >= vw * 0.5 && r.height >= vh * 0.45) || (r.width * r.height >= vw * vh * 0.25);
+                const playerTrap = r.width >= 200 && r.height >= 120 && parseFloat(cs.zIndex || '0') >= 10;
+                if (noContent && clearBg && (huge || playerTrap)) return true;
+            }
+        } catch {}
+        return false;
     };
+    const track = e => { if (e.isTrusted) { lastTs = performance.now(); lastEl = e.target; } };
+    for (const type of ['pointerdown', 'keydown', 'click']) addEventListener(type, track, true);
+
+    window.open = function(url, target, features, ...args) {
+        if (isSelfTarget(target)) return open.call(window, url, target, features, ...args);
+        const fresh = lastTs >= 0 && (performance.now() - lastTs) <= 1000 && navigator.userActivation?.isActive;
+        if (!fresh) return null;
+        if (isBlankOrJs(url)) {
+            if (mode !== 'popups' && hasDialogFeatures(features) && isControl(lastEl)) {
+                return open.call(window, url, target, features, ...args);
+            }
+            return null;
+        }
+        const resolved = resolveUrl(url);
+        const link = lastEl?.closest?.('a[href],area[href]');
+        if (link && resolved && resolved.href === link.href && !isClickjackOverlay(link)) {
+            return open.call(window, url, target, features, ...args);
+        }
+        if (mode !== 'popups' && isControl(lastEl)) {
+            if (hasDialogFeatures(features)) return open.call(window, url, target, features, ...args);
+            if (isSameOrigin(url) && !isRedirectPath(url)) return open.call(window, url, target, features, ...args);
+        }
+        return null;
+    };
+
     addEventListener('click', e => {
-        if (e.isTrusted || allowDialog()) return;
         const link = e.target?.closest?.('a[href],area[href]');
-        if (link && /^_blank$/i.test(link.target)) e.preventDefault();
+        if (!link || !isLinkNewTab(link.target)) return;
+        if (!e.isTrusted) {
+            if (link.hasAttribute?.('download')) return;
+            e.preventDefault();
+            e.stopImmediatePropagation?.();
+            return;
+        }
+        if (!isSameOrigin(link.href) && isClickjackOverlay(link)) {
+            e.preventDefault();
+            e.stopImmediatePropagation?.();
+            try { link.style.pointerEvents = 'none'; } catch {}
+        }
     }, true);
+
+    const guardProtoClick = Ctor => {
+        const proto = Ctor && Ctor.prototype;
+        if (!proto || typeof proto.click !== 'function') return;
+        const orig = proto.click;
+        proto.click = function(...args) {
+            if (isLinkNewTab(this.target) && !this.hasAttribute?.('download')) {
+                if (!this.isConnected || !isSameOrigin(this.href || '')) return;
+            }
+            return orig.apply(this, args);
+        };
+    };
+    guardProtoClick(typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement);
+    guardProtoClick(typeof HTMLAreaElement !== 'undefined' && HTMLAreaElement);
+
+    if (typeof HTMLFormElement !== 'undefined' && typeof HTMLFormElement.prototype.submit === 'function') {
+        const origSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function(...args) {
+            if (isLinkNewTab(this.target)) {
+                const action = this.getAttribute?.('action') || this.action || location.href;
+                if (!this.isConnected || !isSameOrigin(action)) return;
+            }
+            return origSubmit.apply(this, args);
+        };
+    }
 })()"#;
 
 /// The engine does not say how a new tab was asked for. This tells it before the click ends: the middle button, or Ctrl
@@ -2015,6 +2285,50 @@ const KEYS_JS: &str = r#"(()=>{const w=window.chrome&&chrome.webview;if(!w)retur
 addEventListener('keydown',e=>{if(!e.isTrusted||e.repeat||!e.ctrlKey||e.shiftKey||e.altKey||e.metaKey||e.keyCode!==83)return;
 const last=x=>{if(x===e&&!e.defaultPrevented){e.preventDefault();send({__madify_save:1})}};
 addEventListener('keydown',last);setTimeout(()=>removeEventListener('keydown',last))},true)})()"#;
+
+/// Privacy-preserving, event-driven boolean guard for unsaved edits, uploads, WebRTC/camera/mic calls,
+/// and active video playback. Tracks dirty controls per-form so submitting form B never wipes unsaved
+/// edits in form A, and preserves draft protection across Back/Forward Cache (`pagehide`/`pageshow`).
+/// Never reads or sends text, passwords, form values, or filenames.
+const PROTECT_JS: &str = r#"(()=>{const w=window.chrome&&chrome.webview;if(!w)return;const send=w.postMessage.bind(w);
+const dirtyEls=new Set(),fileEls=new Set();
+let unloadGuard=false,uploads=0,pcs=0,tracks=0,playing=0,last=0,bfHidden=false;
+const prune=s=>{for(const el of s)if(el&&el.isConnected===false)s.delete(el);};
+const emit=()=>{if(bfHidden)return;prune(dirtyEls);prune(fileEls);const m=((dirtyEls.size>0||unloadGuard)?1:0)|((fileEls.size>0||uploads>0)?2:0)|((pcs>0||tracks>0)?4:0)|(playing>0?8:0);if(m!==last){last=m;try{send({__hyunProtect:m})}catch{}}};
+const editable=el=>{if(!el||el.nodeType!==1)return false;const tag=el.tagName;
+ if(el.isContentEditable||el.getAttribute('role')==='textbox')return true;
+ if(tag==='TEXTAREA'||tag==='SELECT')return true;
+ if(tag==='INPUT'){const t=(el.type||'text').toLowerCase();return t!=='button'&&t!=='submit'&&t!=='reset'&&t!=='image'&&t!=='hidden'&&t!=='file'&&t!=='search'&&el.getAttribute('role')!=='searchbox';}
+ return false;};
+const inForm=(el,f)=>!!f&&(el.form===f||(typeof f.contains==='function'&&f.contains(el)));
+const onEdit=e=>{if(!e.isTrusted)return;const el=e.target;if(el&&el.tagName==='INPUT'&&(el.type||'').toLowerCase()==='file'){if(el.files&&el.files.length>0)fileEls.add(el);else fileEls.delete(el);emit();return;}
+ if(editable(el)){dirtyEls.add(el);emit();}};
+addEventListener('input',onEdit,true);
+addEventListener('change',onEdit,true);
+const submitTargetsOther=(e,f)=>{const s=e.submitter;const ft=s&&(typeof s.getAttribute==='function'?s.getAttribute('formtarget'):s.formTarget);const t=(ft||(f&&(typeof f.getAttribute==='function'?f.getAttribute('target'):f.target))||'').trim().toLowerCase();return !!t&&t!=='_self';};
+addEventListener('submit',e=>{const f=e.target;const d=x=>{if(x===e&&!e.defaultPrevented&&!submitTargetsOther(e,f)){for(const el of [...dirtyEls])if(inForm(el,f))dirtyEls.delete(el);for(const el of [...fileEls])if(inForm(el,f))fileEls.delete(el);emit();}};addEventListener('submit',d);setTimeout(()=>removeEventListener('submit',d));},true);
+addEventListener('pagehide',e=>{if(e&&e.persisted){bfHidden=true;if(last!==0){last=0;try{send({__hyunProtect:0})}catch{}}return;}dirtyEls.clear();fileEls.clear();unloadGuard=false;uploads=0;pcs=0;tracks=0;playing=0;emit();});
+addEventListener('pageshow',e=>{if(bfHidden||(e&&e.persisted)){bfHidden=false;last=0;emit();}});
+const addEv=EventTarget.prototype.addEventListener;
+EventTarget.prototype.addEventListener=function(t){if(t==='beforeunload'&&(this===window||this===document)){unloadGuard=true;emit();}return addEv.apply(this,arguments);};
+const isUploadBody=b=>b&&(typeof FormData!=='undefined'&&b instanceof FormData||typeof Blob!=='undefined'&&b instanceof Blob);
+if(typeof window.fetch==='function'){const F=window.fetch;window.fetch=function(u,o){if(o&&isUploadBody(o.body)){uploads++;emit();return F.apply(this,arguments).finally(()=>{uploads=Math.max(0,uploads-1);emit();});}return F.apply(this,arguments);};}
+if(typeof XMLHttpRequest!=='undefined'){const S=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(b){if(isUploadBody(b)){uploads++;emit();this.addEventListener('loadend',()=>{uploads=Math.max(0,uploads-1);emit();},{once:true});}return S.apply(this,arguments);};}
+if(typeof RTCPeerConnection==='function'){const RPC=RTCPeerConnection;window.RTCPeerConnection=function(...a){const pc=new RPC(...a);let alive=true;pcs++;emit();
+ const done=()=>{if(alive){alive=false;pcs=Math.max(0,pcs-1);emit();}};
+ const close=pc.close.bind(pc);pc.close=function(){done();return close();};
+ pc.addEventListener('connectionstatechange',()=>{if(pc.connectionState==='closed'||pc.connectionState==='failed')done();});
+ return pc;};window.RTCPeerConnection.prototype=RPC.prototype;}
+const md=navigator.mediaDevices;
+if(md){const watchStream=p=>p.then(s=>{if(s&&s.getTracks){for(const tr of s.getTracks()){let live=true;tracks++;emit();const end=()=>{if(live){live=false;tracks=Math.max(0,tracks-1);emit();}};tr.addEventListener('ended',end,{once:true});const st=tr.stop.bind(tr);tr.stop=function(){end();return st();};}}return s;});
+ if(typeof md.getUserMedia==='function'){const g=md.getUserMedia.bind(md);md.getUserMedia=function(...a){return watchStream(g(...a));};}
+ if(typeof md.getDisplayMedia==='function'){const d=md.getDisplayMedia.bind(md);md.getDisplayMedia=function(...a){return watchStream(d(...a));};}}
+const vids=new WeakSet();
+const syncVid=(v,on)=>{if(!(v instanceof HTMLVideoElement))return;if(on&&!vids.has(v)){vids.add(v);playing++;emit();}else if(!on&&vids.has(v)){vids.delete(v);playing=Math.max(0,playing-1);emit();}};
+addEventListener('playing',e=>syncVid(e.target,true),true);
+addEventListener('pause',e=>syncVid(e.target,false),true);
+addEventListener('ended',e=>syncVid(e.target,false),true);
+addEventListener('emptied',e=>syncVid(e.target,false),true);})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
 if(!d||!P)return;
@@ -2166,7 +2480,16 @@ pub fn wait_exit(pid: u32, ms: u32) {
     }
 }
 
-fn private_bytes(pid: u32) -> Option<u64> {
+/// Snapshot of one browser/engine process's memory usage from a single `GetProcessMemoryInfo` call.
+#[derive(Clone, Debug)]
+pub struct ProcMem {
+    pub pid: u32,
+    pub name: String,
+    pub priv_ws: u64,
+    pub commit: u64,
+}
+
+fn proc_bytes(pid: u32) -> Option<(u64, u64)> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
@@ -2175,13 +2498,15 @@ fn private_bytes(pid: u32) -> Option<u64> {
         let ok = GetProcessMemoryInfo(h, &mut m as *mut _ as *mut _, n);
         let _ = CloseHandle(h);
         ok.ok()?;
-        Some(m.PrivateWorkingSetSize as u64)
+        Some((m.PrivateWorkingSetSize as u64, m.PrivateUsage as u64))
     }
 }
 
-/// Process names and their private memory (the same number as the Memory column in Task Manager).
-pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
-    let mut out = vec![("Aplikasi HYUN (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))];
+/// Process names, PIDs, Private Working Set, and Private Commit for the HYUN Resource Manager.
+pub fn memory_report(env: Option<&Env>) -> Vec<ProcMem> {
+    let self_pid = std::process::id();
+    let (ws, com) = proc_bytes(self_pid).unwrap_or((0, 0));
+    let mut out = vec![ProcMem { pid: self_pid, name: "Aplikasi HYUN (Rust)".to_string(), priv_ws: ws, commit: com }];
     let Some(list) = env
         .and_then(|e| e.cast::<ICoreWebView2Environment8>().ok())
         .and_then(|e| unsafe { e.GetProcessInfos().ok() })
@@ -2202,10 +2527,59 @@ pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
             COREWEBVIEW2_PROCESS_KIND_UTILITY => "Mesin web: jaringan/audio/penyimpanan",
             _ => "Mesin web: lainnya",
         };
-        if let Some(b) = private_bytes(pid as u32) {
-            out.push((name.to_string(), b));
+        if let Some((priv_ws, commit)) = proc_bytes(pid as u32) {
+            out.push(ProcMem { pid: pid as u32, name: name.to_string(), priv_ws, commit });
         }
     }
-    out[1..].sort_by_key(|x| std::cmp::Reverse(x.1));
+    out[1..].sort_by_key(|x| std::cmp::Reverse(x.priv_ws));
     out
+}
+
+/// Asynchronously map each WebView2 renderer `FrameId` to its true renderer process PID via
+/// `ICoreWebView2Environment13::GetProcessExtendedInfos` (never conflates tabs with `BrowserProcessId`).
+pub fn refresh_frame_pids(env: Option<&Env>) {
+    let Some(e13) = env.and_then(|e| e.cast::<ICoreWebView2Environment13>().ok()) else { return };
+    let done = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |hr, list| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list else { return Ok(()) };
+        let mut map = std::collections::HashMap::new();
+        let mut n = 0u32;
+        if unsafe { list.Count(&mut n) }.is_ok() {
+            for i in 0..n {
+                let Ok(ext) = (unsafe { list.GetValueAtIndex(i) }) else { continue };
+                let Ok(pi) = (unsafe { ext.ProcessInfo() }) else { continue };
+                let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                let _ = unsafe { pi.ProcessId(&mut pid) };
+                let _ = unsafe { pi.Kind(&mut kind) };
+                if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || pid <= 0 {
+                    continue;
+                }
+                let Ok(frames) = (unsafe { ext.AssociatedFrameInfos() }) else { continue };
+                let Ok(it) = (unsafe { frames.GetIterator() }) else { continue };
+                loop {
+                    let mut has = BOOL::default();
+                    if unsafe { it.HasCurrent(&mut has) }.is_err() || !has.as_bool() {
+                        break;
+                    }
+                    if let Ok(fi) = unsafe { it.GetCurrent() } {
+                        if let Ok(fi2) = fi.cast::<ICoreWebView2FrameInfo2>() {
+                            let mut fid = 0u32;
+                            if unsafe { fi2.FrameId(&mut fid) }.is_ok() && fid != 0 {
+                                map.insert(fid, pid as u32);
+                            }
+                        }
+                    }
+                    let mut next = BOOL::default();
+                    if unsafe { it.MoveNext(&mut next) }.is_err() || !next.as_bool() {
+                        break;
+                    }
+                }
+            }
+        }
+        post(Ev::FramePids(map));
+        Ok(())
+    }));
+    let _ = unsafe { e13.GetProcessExtendedInfos(&done) };
 }

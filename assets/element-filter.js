@@ -73,6 +73,7 @@
         const fixed = floating(box);
         const modal = fixed && (box.matches('dialog,[role=dialog],[aria-modal=true]') ||
             /modal|popup|overlay|interstitial/i.test(hint(box)) || box.getBoundingClientRect().height > innerHeight * .35);
+        watch();
         conceal(box, modal ? "modal" : "");
         if (!modal) return;
         if (box.matches('dialog[open]')) box.close();
@@ -102,11 +103,12 @@
             if (box && floating(box) && box.querySelector('button.ads-flex-close')) hide(box);
             return;
         }
+        const label = hint(el);
         const info = [el.getAttribute("src"), el.getAttribute("data-src"), el.getAttribute("alt"),
-            el.getAttribute("title"), el.getAttribute("aria-label"), link?.getAttribute("href"), hint(el)]
+            el.getAttribute("title"), el.getAttribute("aria-label"), link?.getAttribute("href"), label]
             .map(s => (s || "").slice(0,512)).join(" ");
         const known = brand.test(info) || promo.test(info);
-        const declared = adBox.test(hint(el)) || el.matches('[data-ad],[data-ad-slot]');
+        const declared = adBox.test(label) || el.matches('[data-ad],[data-ad-slot]');
         const dialog = el.matches('dialog,[role=dialog],[aria-modal=true]');
         if (!known && !declared && !dialog && !el.matches(media)) return;
         const outside = link && /^https?:$/.test(link.protocol) && link.hostname !== location.hostname;
@@ -165,18 +167,69 @@
         }
         pending.clear();
     }
+    // A document-wide observer retains replaced text nodes until the next
+    // microtask. Reserve it for manual rules and pages with ad containers.
+    const signals = 'ins[data-revive-id],dialog[open],[role=dialog],[aria-modal=true],[data-ad],[data-ad-slot],.ads-flex-container,' +
+        'img:not([src]):not([srcset]),[role=img][aria-label],a[target="_blank"] img,.popup,.banner,.ad-container';
+    let watching = false, probe = 0;
+    function schedule(node) {
+        if (!node || !node.isConnected) return;
+        if (node === document.documentElement || pending.size >= 128) {
+            pending.clear();
+            pending.add(document.documentElement);
+        } else if (!pending.has(document.documentElement)) pending.add(node);
+        if (!frame) frame = requestAnimationFrame(flush);
+    }
     const observer = new MutationObserver(records => {
+        if (records.length > 256) {
+            schedule(document.documentElement);
+            return;
+        }
         for (const r of records) {
             if (r.type === 'attributes') {
                 if (r.attributeName === "id" || r.attributeName === "class") {
                     for (const selector of selectors) if (r.target.matches(selector)) pending.add(r.target);
                 } else if (r.target.matches(candidates)) pending.add(r.target);
-            } else for (const n of r.addedNodes) {
-                if (n.nodeType === 1 && !n.matches('script,style,link,meta')) pending.add(n);
+            } else if (r.target.childElementCount) {
+                for (const n of r.addedNodes) {
+                    if (n.nodeType === 1 && !n.matches('script,style,link,meta')) pending.add(n);
+                    if (pending.size >= 128) {
+                        schedule(document.documentElement);
+                        return;
+                    }
+                }
             }
         }
         if (pending.size && !frame) frame = requestAnimationFrame(flush);
     });
+    function watch() {
+        if (watching) return;
+        watching = true;
+        stopProbe();
+        observer.observe(document, {subtree:true,childList:true,attributes:true,
+            attributeFilter:["href","src","data-src","alt","title","role","aria-modal","open","data-ad","data-ad-slot",...(selectors.length ? ["id","class"] : [])]});
+    }
+    // Capturing load/error covers lazy images and frames, including failed
+    // requests. Dialogs and inert markup can also appear without loading a URL.
+    function onMedia(e) {
+        const el = e.target;
+        if (el?.matches?.("img,iframe,object,dialog")) schedule(el.closest("a[href]") || el);
+    }
+    function check() {
+        clearTimeout(probe);
+        if (document.hidden || watching) return;
+        if (document.querySelector(signals)) {
+            watch();
+            schedule(document.documentElement);
+        } else {
+            probe = setTimeout(check, 1500);
+        }
+    }
+    function stopProbe() {
+        clearTimeout(probe);
+        document.removeEventListener("visibilitychange",check);
+        for (const event of ["load","error","toggle"]) document.removeEventListener(event,onMedia,true);
+    }
 
     // Prefer a unique, stable ID or class. Don't persist image URLs or link tokens.
     const token = /^[a-zA-Z_][a-zA-Z0-9_-]{0,79}$/;
@@ -232,6 +285,8 @@
         return result;
     }
     window[key] = {pick,stop(){
+        stopProbe();
+        pending.clear();
         observer.disconnect();
         styleGuard.disconnect();
         cancelAnimationFrame(frame);
@@ -242,8 +297,13 @@
     }};
     addEventListener("contextmenu",remember,true);
     if (auto || rules.length) {
-        observer.observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:["href","src","data-src","alt","title",...(selectors.length ? ["id","class"] : [])]});
+        if (rules.length || document.querySelector(signals)) watch();
         pending.add(document.documentElement);
         flush();
+        if (!watching) {
+            for (const event of ["load","error","toggle"]) document.addEventListener(event,onMedia,true);
+            document.addEventListener("visibilitychange",check);
+            if (!document.hidden) probe = setTimeout(check, 350);
+        }
     }
 })

@@ -51,8 +51,15 @@ impl BarStyle {
         [0, 6, normal, 17][self.corners.min(3) as usize]
     }
 
-    // Blend against the theme, never against web content. One solid fill in the
-    // default case, one gradient in translucent mode, no extra bitmap or timer.
+    fn wall_palette(self, k: Colors, backdrop: u32, private: bool) -> (Colors, u32) {
+        let tint = self.color.unwrap_or(k.bar) & 0xffffff;
+        let tint = if private { lerp(tint, 0x4a2a86, 0.45) } else { tint };
+        let alpha = [255u32, 191, 128, 64, 0][self.transparency.min(4) as usize];
+        let bar = lerp(backdrop, tint, alpha as f32 / 255.0);
+        (Self::ink(k, bar), (alpha << 24) | tint)
+    }
+
+    // The vertical tab rail keeps its own theme gradient.
     fn palette(self, k: Colors, grad: (u32, u32), private: bool) -> (Colors, u32, u32) {
         let tint = self.color.unwrap_or(k.bar) & 0xffffff;
         let layer = |accent| {
@@ -68,11 +75,14 @@ impl BarStyle {
         if self.color.is_none() && self.transparency == 0 {
             return (k, a, b);
         }
-        let bar = lerp(a, b, 0.5);
+        (Self::ink(k, lerp(a, b, 0.5)), a, b)
+    }
+
+    fn ink(k: Colors, bar: u32) -> Colors {
         let text = foreground(bar);
         let dim = lerp(bar, text, 0.87);
         let hover = lerp(bar, if text == 0xffffff { 0 } else { 0xffffff }, 0.29);
-        (Colors { bar, text, dim, hover, ..k }, a, b)
+        Colors { bar, text, dim, hover, ..k }
     }
 }
 
@@ -87,6 +97,72 @@ fn movable(h: Hit) -> Option<usize> {
 }
 
 impl App {
+    /// Retain just the top strip after leaving Home. Its pixels come from the
+    /// same full-window cover crop as Home, never from the current website.
+    fn copy_bar_wall(&mut self, buf: &Surface, h: i32, window_h: i32) -> Option<u32> {
+        if self.set.bar_style.transparency == 0 || self.plain_wall() {
+            self.bar_wall = None;
+            return None;
+        }
+        let key = self.wall_key();
+        let w = buf.w;
+        let matches = self.bar_wall.as_ref().is_some_and(|(name, height, strip, _)| {
+            *name == key && *height == window_h && strip.w == w && strip.h == h
+        });
+        if !matches {
+            // Restoring a website needs only the toolbar. Reuse Home's bitmap if
+            // available, otherwise draw the identical crop directly into the strip.
+            let cached = self.wall.as_ref().is_some_and(|(name, sf)| *name == key && sf.w == w && sf.h == window_h);
+            let direct = if cached { None } else { self.file_wall(&key, buf.dc, w, window_h, h) };
+            let (name, strip) = if let Some(strip) = direct {
+                (key, strip)
+            } else {
+                self.prepare_wall(buf.dc, w, window_h);
+                let (name, sf) = self.wall.as_ref()?;
+                let strip = Surface::new(buf.dc, w, h);
+                if sf.w == w && sf.h == window_h {
+                    sf.copy_to(strip.dc, 0, 0);
+                } else {
+                    sf.stretch_to(strip.dc, 0, 0, w, window_h);
+                }
+                (name.clone(), strip)
+            };
+            // Sample only when the strip changes, not on hover or every paint.
+            let mut rgb = [0u32; 3];
+            for i in 0..12 {
+                let px = unsafe { GetPixel(strip.dc, w * (2 * i + 1) / 24, h / 4) }.0;
+                rgb[0] += px & 255;
+                rgb[1] += (px >> 8) & 255;
+                rgb[2] += (px >> 16) & 255;
+            }
+            let average = ((rgb[0] / 12) << 16) | ((rgb[1] / 12) << 8) | (rgb[2] / 12);
+            self.bar_wall = Some((name, window_h, strip, average));
+        }
+        let (_, _, strip, average) = self.bar_wall.as_ref()?;
+        strip.copy_to(buf.dc, 0, 0);
+        Some(*average)
+    }
+
+    pub(super) fn paint_top_background(&mut self, buf: &Surface, h: i32, window_h: i32) -> u32 {
+        let style = self.set.bar_style;
+        let k = self.col();
+        let r = rect(0, 0, buf.w, h);
+        let backdrop = self.copy_bar_wall(buf, h, window_h);
+        let c = Canvas::new(buf);
+        if style.transparency == 0 {
+            return self.paint_bar_background(&c, r);
+        }
+        if backdrop.is_none() {
+            c.fill(&r, k.page);
+        }
+        let (ink, overlay) = style.wall_palette(k, backdrop.unwrap_or(k.page), self.private);
+        if overlay >> 24 != 0 {
+            c.shade(&r, overlay);
+        }
+        self.bar_ink = Some(ink);
+        ink.bar
+    }
+
     pub(super) fn paint_bar_background(&mut self, c: &Canvas, r: RECT) -> u32 {
         let (ink, a, b) = self.set.bar_style.palette(self.col(), self.grad(), self.private);
         if a == b {
@@ -211,7 +287,7 @@ impl App {
             if style.transparency >= 4 {
                 "Warna disembunyikan. Pilih warna untuk menampilkannya."
             } else {
-                "Warna tema di balik bilah"
+                "Wallpaper di balik bilah"
             },
             &["0%", "25%", "50%", "75%", "100%"],
             style.transparency.min(4) as usize,
@@ -330,6 +406,21 @@ mod tests {
             previous = Some((left, right));
         }
         assert_eq!(style.color, Some(0x14766a));
+    }
+
+    #[test]
+    fn toolbar_blends_with_the_wallpaper_and_preserves_the_edit_field() {
+        let k = colors(1, false, false);
+        for (step, alpha) in [255, 191, 128, 64, 0].into_iter().enumerate() {
+            let style = BarStyle { color: Some(0xffb7cd), transparency: step as u8, ..Default::default() };
+            let (ink, overlay) = style.wall_palette(k, 0x010237, false);
+            assert_eq!(overlay >> 24, alpha);
+            assert_eq!(ink.bar, lerp(0x010237, 0xffb7cd, alpha as f32 / 255.0));
+            assert_eq!(ink.field, k.field);
+        }
+        let clear = BarStyle { transparency: 4, ..Default::default() };
+        assert_eq!(clear.wall_palette(k, 0x101010, false).0.text, 0xffffff);
+        assert_eq!(clear.wall_palette(k, 0xfefefe, false).0.text, 0x15141c);
     }
 
     #[test]

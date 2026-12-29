@@ -455,6 +455,8 @@ struct Tab {
     media_wait: u32,
     page: Page,
     url: String,
+    /// Unsubmitted text typed into the address box while on this tab, preserved across tab switches.
+    draft_url: Option<String>,
     title: String,
     icon: Option<Rc<Image>>,
     view: Option<View>,
@@ -507,6 +509,7 @@ impl Tab {
             id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0,
             page: if internal { Page::from_url(url) } else { Page::Web },
             url: if internal { String::new() } else { url.into() },
+            draft_url: None,
             title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
             icon,
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
@@ -524,6 +527,14 @@ impl Tab {
     fn clear_protect(&mut self) {
         self.protect_main = crate::sysmem::TabProtect::default();
         self.protect_subs.clear();
+    }
+
+    fn set_draft_url(&mut self, text: &str) {
+        self.draft_url = (text != self.address()).then(|| text.to_owned());
+    }
+
+    fn display_address(&self) -> &str {
+        self.draft_url.as_deref().unwrap_or_else(|| self.address())
     }
 
     fn apply_protect(&mut self, p: crate::sysmem::TabProtect, frame: Option<u64>) {
@@ -1638,6 +1649,14 @@ impl App {
     fn activate(&mut self, i: usize) {
         let i = i.min(self.tabs.len() - 1);
         let now = Instant::now();
+        if i != self.active {
+            if self.typed {
+                let draft = if self.filled().is_some() { self.last_typed.clone() } else { self.edit_text() };
+                self.tabs[self.active].set_draft_url(&draft);
+            } else {
+                self.tabs[self.active].draft_url = None;
+            }
+        }
         let (old_id, old_shown) = {
             let old = &mut self.tabs[self.active];
             old.seen = now;
@@ -1655,9 +1674,15 @@ impl App {
             }
         }
         self.scroll = 0;
-        self.typed = false;
+        let restored = self.tabs[i].draft_url.clone();
+        self.typed = restored.is_some();
+        self.last_typed = restored.clone().unwrap_or_default();
         self.page_full = false;
         self.hide_suggest();
+        if let Some(draft) = restored {
+            self.set_edit(&draft);
+            self.shown_url = (new_id, draft);
+        }
         self.cur().seen = Instant::now();
         self.entered_page();
         self.focus_content();
@@ -1679,7 +1704,17 @@ impl App {
         self.sync();
         match (self.cur().page, &self.tabs[self.active].view) {
             (Page::Web, Some(v)) => v.focus(),
-            (Page::Home, _) => self.focus_url(),
+            (Page::Home, _) => {
+                if self.typed {
+                    let end = self.edit_text().encode_utf16().count();
+                    unsafe {
+                        let _ = SetFocus(Some(self.edit));
+                        SendMessageW(self.edit, 0x00B1 /* EM_SETSEL */, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                    }
+                } else {
+                    self.focus_url();
+                }
+            }
             _ => unsafe {
                 let _ = SetFocus(Some(self.hwnd));
             },
@@ -1921,6 +1956,7 @@ impl App {
 
     fn navigate(&mut self, url: &str) {
         self.typed = false;
+        self.cur().draft_url = None;
         self.hide_suggest();
         self.scroll = 0;
         if url.to_ascii_lowercase().starts_with("madify://") {
@@ -2344,6 +2380,9 @@ impl App {
                     }
                     if new_doc {
                         t.clear_protect();
+                        if url != t.url {
+                            t.draft_url = None;
+                        }
                     }
                     self.tabs[i].url = url;
                     if moved || new_doc {
@@ -3160,7 +3199,8 @@ impl App {
                 // Only after one more letter at the end: never while erasing, and not for pasted text.
                 let more = t.strip_prefix(self.last_typed.as_str()).is_some_and(|x| x.chars().count() == 1);
                 self.fill = if more && !self.set.no_complete { store::complete(&t, &self.marks, &self.history) } else { None };
-                self.last_typed = t;
+                self.last_typed = t.clone();
+                self.cur().set_draft_url(&t);
                 if let Some((full, _)) = self.fill.clone() {
                     self.set_edit(&full);
                     // The added part is selected, so the next letter replaces it.
@@ -3277,6 +3317,7 @@ impl App {
                 self.unfill();
                 if self.sugg.is_empty() {
                     self.typed = false;
+                    self.cur().draft_url = None;
                     self.shown_url.1 = "\0".into();
                     self.sync();
                     if self.cur().page != Page::Home {
@@ -3653,6 +3694,7 @@ impl App {
             }
             Cmd::Home => {
                 self.cur().page = Page::Home;
+                self.cur().draft_url = None;
                 self.typed = false;
                 self.focus_content();
             }
@@ -4166,9 +4208,10 @@ impl App {
             }
         }
         let t = &self.tabs[active];
-        if t.id != self.shown_url.0 || (!self.typed && t.address() != self.shown_url.1) {
-            self.set_edit(t.address());
-            self.shown_url = (t.id, t.address().to_owned());
+        let addr = t.display_address();
+        if t.id != self.shown_url.0 || (!self.typed && addr != self.shown_url.1) {
+            self.set_edit(addr);
+            self.shown_url = (t.id, addr.to_owned());
         }
         let label = t.label();
         if self.shown_title.as_deref() != Some(label) {
@@ -5146,6 +5189,23 @@ mod tests {
         t.pip = false;
         t.tidied = Some(due);
         assert!(!t.needs_reclaim(&set, due, 90));
+    }
+
+    #[test]
+    fn address_bar_draft_is_stored_per_tab_and_clears_when_matching_url() {
+        let mut home = Tab::new(1, "madify://home", "", String::new(), None);
+        assert_eq!(home.display_address(), "");
+        home.set_draft_url("hfgdhfg");
+        assert_eq!(home.display_address(), "hfgdhfg");
+        home.set_draft_url("");
+        assert_eq!(home.draft_url, None);
+
+        let mut web = Tab::new(2, "https://example.com/", "Example", String::new(), None);
+        assert_eq!(web.display_address(), "https://example.com/");
+        web.set_draft_url("rust lang");
+        assert_eq!(web.display_address(), "rust lang");
+        web.set_draft_url("https://example.com/");
+        assert_eq!(web.draft_url, None);
     }
 
     #[test]

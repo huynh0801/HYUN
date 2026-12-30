@@ -23,16 +23,25 @@ pub struct BarStyle {
     pub width: u8,
     pub height: u8,
     #[serde(deserialize_with = "read_tool_order")]
-    pub order: [u8; 7],
+    pub order: [u8; 8],
 }
 
 // The first three slots are before the address box, the rest after it.
 // Back, the extension host, memory meter and menu keep their own positions.
-pub const TOOL_ORDER: [u8; 7] = [0, 1, 2, 10, 7, 8, 9];
+pub const TOOL_ORDER: [u8; 8] = [0, 1, 2, 12, 10, 7, 8, 9];
 
-fn read_tool_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 7], D::Error> {
-    let order = <[u8; 7]>::deserialize(d)?;
-    Ok(if TOOL_ORDER.iter().all(|i| order.contains(i)) { order } else { TOOL_ORDER })
+fn read_tool_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 8], D::Error> {
+    let raw = Vec::<u8>::deserialize(d)?;
+    if raw.len() == 8 && TOOL_ORDER.iter().all(|i| raw.contains(i)) {
+        let mut out = TOOL_ORDER;
+        out.copy_from_slice(&raw);
+        return Ok(out);
+    }
+    const LEGACY: [u8; 7] = [0, 1, 2, 10, 7, 8, 9];
+    if raw.len() == 7 && LEGACY.iter().all(|i| raw.contains(i)) {
+        return Ok([raw[0], raw[1], raw[2], 12, raw[3], raw[4], raw[5], raw[6]]);
+    }
+    Ok(TOOL_ORDER)
 }
 
 impl Default for BarStyle {

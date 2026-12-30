@@ -5008,6 +5008,7 @@ impl App {
                 ui::HISTORY => self.toggle_page(Page::History),
                 ui::MARKS => self.toggle_page(Page::Bookmarks),
                 ui::LOADS => self.toggle_page(Page::Downloads),
+                ui::OFFICE => self.command(Cmd::MiniMode),
                 _ => {}
             },
             Hit::SiteShield => self.modals.push(Modal::ShieldMenu),

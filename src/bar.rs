@@ -322,8 +322,9 @@ impl App {
                 r.right - s(4),
                 0.0,
             );
-            let step = s(54).min((f.w - s(30)) / 7);
-            let x = (r.left + r.right - step * 7 - s(24)) / 2;
+            let n = style.order.len() as i32;
+            let step = s(50).min((f.w - s(30)) / n);
+            let x = (r.left + r.right - step * n - s(24)) / 2;
             let cy = r.bottom - s(30);
             c.fill(&rect(x + 3 * step + s(12), cy - s(14), 1, s(28)), k.dim);
             for (i, &id) in style.order.iter().enumerate() {
@@ -376,7 +377,7 @@ mod tests {
         assert_eq!(s.tools, 3);
         let bar = s.bar_style;
         assert_eq!((bar.tab_limit(), bar.height_delta(), bar.radius(11), bar.radius(17)), (224, 0, 11, 17));
-        assert_eq!(bar.order, [FORWARD, RELOAD, HOME, LINK, HISTORY, MARKS, LOADS].map(|i| i as u8));
+        assert_eq!(bar.order, [FORWARD, RELOAD, HOME, OFFICE, LINK, HISTORY, MARKS, LOADS].map(|i| i as u8));
         let c = colors(0, false, false);
         let (k, a, b) = bar.palette(c, (0, 0), false);
         assert_eq!((k.text, a, b), (c.text, c.bar, c.bar));
@@ -445,9 +446,12 @@ mod tests {
     fn custom_order_round_trips_and_bad_indices_are_safe() {
         let mut bar =
             BarStyle { color: Some(0xffb7cd), corners: 0, width: 0, height: 3, transparency: 2, ..BarStyle::default() };
-        bar.order.swap(0, 6);
+        bar.order.swap(0, 7);
         let value = serde_json::to_string(&bar).unwrap();
         assert_eq!(serde_json::from_str::<BarStyle>(&value).unwrap(), bar);
+        // Legacy 7-slot order migrates cleanly by inserting Office Mode (12) right after the address bar.
+        let legacy: BarStyle = serde_json::from_str(r#"{"order":[2,1,0,9,8,7,10]}"#).unwrap();
+        assert_eq!(legacy.order, [2, 1, 0, 12, 9, 8, 7, 10]);
         let invalid: BarStyle =
             serde_json::from_str(r#"{"order":[0,1,1,255,7,8,9],"height":250,"width":220,"corners":250}"#).unwrap();
         assert_eq!(invalid.order, TOOL_ORDER);

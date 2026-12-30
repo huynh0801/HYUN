@@ -114,10 +114,10 @@ pub(super) const ENGINE: u8 = 5;
 const TOGGLE: u8 = 6;
 const BUTTON: u8 = 7;
 /// Toolbar buttons that can be hidden: icon and name. `Settings::tools` depends on this order, so do not change it.
-pub(super) const TOOLS: [(&str, &str); 12] = [
+pub(super) const TOOLS: [(&str, &str); 13] = [
     ("\u{E72A}", "Maju"), ("\u{E72C}", "Muat ulang"), ("\u{E80F}", "Home page"), ("\u{F2B7}", "Terjemahkan halaman"), ("\u{E734}", "Simpan bookmark"),
     ("\u{ECAD}", "Pemakaian memori"), ("\u{EA86}", "Ekstensi"), ("\u{E81C}", "Riwayat"), ("\u{E8A4}", "Halaman bookmark"), ("\u{E896}", "Unduhan"),
-    ("\u{E71B}", "Salin alamat"), ("\u{E714}", "Unduh media"),
+    ("\u{E71B}", "Salin alamat"), ("\u{E714}", "Unduh media"), ("\u{E944}", "Mode mini kerja"),
 ];
 /// Parts of the start page that can be hidden. `Settings::home` depends on this order, so do not change it.
 const HOMES: [(&str, &str); 6] = [("\u{E823}", "Jam"), ("\u{E916}", "Format 12 jam"), ("\u{E77B}", "Sapaan dan tanggal"), ("\u{E734}", "Bookmark"), ("\u{E700}", "Tombol di bawah"), ("\u{E721}", "Bilah pencarian")];
@@ -161,6 +161,8 @@ pub(super) const MARKS: usize = 8;
 pub(super) const LOADS: usize = 9;
 /// Shown unless its bit is set, so that it also appears for people who chose their buttons earlier.
 const MEDIA: usize = 11;
+/// Office Mode (Work Mini Mode) button on the toolbar; shown by default and freely reorderable in Settings.
+pub(super) const OFFICE: usize = 12;
 /// Special number for restoring the default choices.
 pub(super) const LINK: usize = 10;
 pub(super) const TOOL_RESET: u8 = 99;
@@ -362,15 +364,15 @@ impl App {
 
     /// Whether this toolbar button was chosen to be visible.
     pub(super) fn tool(&self, i: usize) -> bool {
-        (self.set.tools & 1 << i != 0) != (i == MEDIA)
+        (self.set.tools & 1 << i != 0) != (i == MEDIA || i == OFFICE)
     }
     /// Whether this part of the start page was chosen to be visible.
     fn part(&self, i: usize) -> bool {
         home_part(self.set.home, i)
     }
     /// Additional buttons on the right. Narrow windows keep as many as fit beside a usable address box.
-    fn extra_tools(&self, w: i32) -> ([usize; 4], usize) {
-        let mut ids = [0; 4];
+    fn extra_tools(&self, w: i32) -> ([usize; 5], usize) {
+        let mut ids = [0; 5];
         let limit = if w < self.s(760) {
             let meter = if self.tool(METER) { self.s(108) } else { 0 };
             let free = w - self.omni_x() - self.s(44 + 10 + 200) - meter - self.dl_pill_w(w) - self.ext_w();
@@ -3022,7 +3024,7 @@ impl App {
                     v.extend(TOOLS.iter().enumerate().map(|(i, t)| Item { on: self.tool(i), ..item(t.0, t.1, "", Some(Ev::Tool(i as u8))) }));
                     v.push(sep());
                     v.push(item("\u{E7A7}", "Kembalikan bawaan", "", Some(Ev::Tool(TOOL_RESET))));
-                    self.open_menu(v, 280, 14, None);
+                    self.open_menu(v, 280, 15, None);
                 }
                 Modal::HomeMenu => {
                     let mut v = vec![item("", "Yang tampil di halaman awal", "", None)];
@@ -3700,7 +3702,7 @@ impl App {
             if let Some(Kind::Menu(v)) = self.pop.as_mut().map(|p| &mut p.kind) {
                 for i in v {
                     match i.ev {
-                        Some(Ev::Tool(t @ 0..TOOL_RESET)) => i.on = set & 1 << t != 0,
+                        Some(Ev::Tool(t @ 0..TOOL_RESET)) => i.on = (set & 1 << t != 0) != (t as usize == MEDIA || t as usize == OFFICE),
                         Some(Ev::HomePart(t @ 0..TOOL_RESET)) => i.on = home_part(home, t as usize),
                         _ => {}
                     }

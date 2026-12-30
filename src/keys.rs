@@ -36,7 +36,7 @@ const fn act(id: &'static str, label: &'static str, cmd: Cmd, main: u32, also: &
     Act { id, label, cmd, main, also }
 }
 
-pub const ACTS: [Act; 22] = [
+pub const ACTS: [Act; 24] = [
     act("new-tab", "Tab baru", Cmd::NewTab, ctrl(VK_T), &[ctrl(VK_N)]),
     act("ember", "Tab Bara", Cmd::Burn, ctrl_shift(VK_E), &[]),
     act("close-tab", "Tutup tab", Cmd::CloseTab, ctrl(VK_W), &[ctrl(VK_F4)]),
@@ -57,6 +57,8 @@ pub const ACTS: [Act; 22] = [
     act("private", "Jendela privat", Cmd::Private, ctrl_shift(VK_N), &[]),
     act("full-screen", "Layar penuh", Cmd::Fullscreen, plain(VK_F11), &[]),
     act("pip", "Video di jendela kecil", Cmd::Pip, alt(VK_P), &[]),
+    act("mini-mode", "Mode mini kerja", Cmd::MiniMode, alt(VK_M), &[]),
+    act("boss-key", "Sembunyikan cepat", Cmd::BossKey, ALT | SHIFT | VK_H.0 as u32, &[]),
     act("translate", "Terjemahkan halaman", Cmd::Translate, alt(VK_T), &[]),
     act("vertical-tabs", "Tab vertikal", Cmd::SideTabs, ctrl_shift(VK_OEM_COMMA), &[]),
 ];
@@ -167,6 +169,30 @@ pub fn names(chord: u32) -> Vec<String> {
     v
 }
 
+/// Current chord bound to a command, if it is listed in `ACTS`.
+pub fn chord_for(cmd: Cmd) -> Option<u32> {
+    ACTS.iter().position(|a| a.cmd == cmd).map(now)
+}
+
+/// Convert an internal chord into Win32 `RegisterHotKey` `(modifiers, vk)` with `MOD_NOREPEAT`.
+pub fn to_hotkey(chord: u32) -> Option<(u32, u32)> {
+    let vk = chord & 0xffff;
+    if vk == 0 || !allowed(chord) {
+        return None;
+    }
+    let mut mods = MOD_NOREPEAT.0;
+    if chord & ALT != 0 {
+        mods |= MOD_ALT.0;
+    }
+    if chord & CTRL != 0 {
+        mods |= MOD_CONTROL.0;
+    }
+    if chord & SHIFT != 0 {
+        mods |= MOD_SHIFT.0;
+    }
+    Some((mods, vk))
+}
+
 /// The shortcut of a command as text for menus; empty when it has none.
 pub fn text(cmd: Cmd) -> String {
     ACTS.iter().position(|a| a.cmd == cmd).map_or_else(String::new, |i| names(now(i)).join("+"))
@@ -225,5 +251,16 @@ mod tests {
         assert_eq!(taken(i, ctrl(VK_T)).map(|a| a.id), Some("new-tab"));
         assert_eq!(choose(i, alt(VK_Q)), vec![("pip".to_string(), alt(VK_Q))]);
         assert!(choose(i, alt(VK_P)).is_empty());
+    }
+
+    #[test]
+    fn mini_mode_and_boss_key_hotkey_conversion() {
+        set(&[]);
+        assert_eq!(find(alt(VK_M)), Some(Cmd::MiniMode));
+        assert_eq!(find(ALT | SHIFT | VK_H.0 as u32), Some(Cmd::BossKey));
+        let (mods, vk) = to_hotkey(chord_for(Cmd::BossKey).unwrap()).unwrap();
+        assert_eq!(vk, VK_H.0 as u32);
+        assert_eq!(mods, MOD_NOREPEAT.0 | MOD_ALT.0 | MOD_SHIFT.0);
+        assert_eq!(to_hotkey(plain(VK_A)), None);
     }
 }

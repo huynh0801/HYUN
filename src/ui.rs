@@ -797,6 +797,79 @@ impl App {
         }
     }
 
+    pub fn paint_mini_bar(&mut self, dc: HDC) {
+        let mut r = RECT::default();
+        let _ = unsafe { GetClientRect(self.mini_bar, &mut r) };
+        let (w, h) = (r.right, r.bottom);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let saved_hits = std::mem::take(&mut self.hits);
+        let buf = Surface::new(dc, w, h);
+        let base = self.paint_top_background(&buf, h, h);
+        let c = Canvas::new(&buf);
+        self.paint_mini_chrome(&c, w, h, base);
+        self.mini_hits = std::mem::replace(&mut self.hits, saved_hits);
+        buf.copy_to(dc, 0, 0);
+    }
+
+    fn paint_mini_chrome(&mut self, c: &Canvas, w: i32, h: i32, base: u32) {
+        let k = self.col();
+        let dpi = self.dpi;
+        let s = move |v: i32| v * dpi / 96;
+        let (ga, gb) = self.grad();
+        let ac = self.ac();
+        let cy = (h - s(22)) / 2;
+        let (can_back, loading) = (
+            self.tabs[self.active].back || self.tabs[self.active].page != Page::Home,
+            self.tabs[self.active].loading,
+        );
+
+        // Left compact controls: Back, Reload, Address toggle
+        let mut x = s(4);
+        self.button(c, rect(x, cy, s(24), s(22)), "\u{E72B}", Hit::Back, can_back, Some(k.text));
+        x += s(25);
+        let reload = if loading { "\u{E711}" } else { "\u{E72C}" };
+        self.button(c, rect(x, cy, s(24), s(22)), reload, Hit::Reload, true, Some(k.text));
+        x += s(25);
+        let url_col = if self.mini_url_open { ac } else { k.text };
+        self.button(c, rect(x, cy, s(24), s(22)), "\u{E721}", Hit::MiniUrl, true, Some(url_col));
+        x += s(28);
+
+        // Right compact controls: Opacity cycle, Exit Mini Mode, Close
+        let close_r = rect(w - s(26), cy, s(24), s(22));
+        let exit_r = rect(close_r.left - s(25), cy, s(24), s(22));
+        let alpha_r = rect(exit_r.left - s(25), cy, s(24), s(22));
+        let alpha_glyph = match self.set.mini_alpha {
+            230..=255 => "\u{E706}",
+            185..=229 => "\u{E793}",
+            _ => "\u{E708}",
+        };
+        let alpha_col = if self.set.mini_alpha < 255 { ac } else { k.dim };
+        self.button(c, alpha_r, alpha_glyph, Hit::MiniAlpha, true, Some(alpha_col));
+        self.button(c, exit_r, "\u{E740}", Hit::MiniExit, true, Some(k.text));
+        let cg = self.glow(Hit::Close);
+        if cg > 0.0 {
+            c.round(&close_r, s(6), op(lerp(base, 0xe0263c, cg)));
+        }
+        c.text("\u{E8BB}", &close_r, &self.fonts.tiny, k.text, CENTER);
+        self.hits.push((close_r, Hit::Close));
+
+        // Middle: expanded inline address field OR draggable compact title
+        let mid_w = (alpha_r.left - s(4) - x).max(0);
+        if mid_w >= s(40) {
+            if self.mini_url_open {
+                let box_r = rect(x, s(3), mid_w, h - s(6));
+                c.round2(&inset(&box_r, -1), s(9), ga, gb);
+                c.round(&box_r, s(8), op(k.field));
+            } else {
+                let label = self.tabs[self.active].label();
+                c.text(label, &rect(x + s(2), 0, mid_w - s(4), h), &self.fonts.small, k.dim, LEFT);
+            }
+        }
+        c.fill(&rect(0, h - 1, w, 1), lerp(base, k.hover, 0.45));
+    }
+
     fn paint_chrome(&mut self, buf: &Surface, w: i32, window_h: i32) {
         let k = self.col();
         let dpi = self.dpi;
@@ -806,6 +879,10 @@ impl App {
         let ac = self.ac();
         let base = self.paint_top_background(buf, h, window_h);
         let c = Canvas::new(buf);
+        if self.mini_mode {
+            self.paint_mini_chrome(&c, w, h, base);
+            return;
+        }
         let field_ink = k;
         let k = self.col();
 
@@ -2434,6 +2511,7 @@ impl App {
                 17 => {
                     self.set.keys.clear();
                     keys::set(&[]);
+                    self.register_boss_hotkey(true);
                     self.save_settings();
                 }
                 _ => self.handle(Ev::Douse),
@@ -2642,16 +2720,18 @@ impl App {
         let c = Canvas::new(&buf);
         c.fill(&r, k.field);
         let h = self.s(40);
+        let compact = r.right < self.s(280);
+        let icon_x = self.s(if compact { 8 } else { 12 });
+        let text_x = self.s(if compact { 30 } else { 38 });
+        let text_w = (r.right - text_x - self.s(if compact { 6 } else { 10 })).max(0);
         for (i, b) in self.sugg.iter().enumerate() {
             let y = i as i32 * h;
             if i as i32 == self.sugg_sel {
                 c.round(&rect(self.s(4), y + self.s(2), r.right - self.s(8), h - self.s(4)), self.s(8), op(k.hover));
             }
-            self.badge(&c, &b.url, &b.title, self.s(12), y + self.s(12), self.s(16), self.logo(host_of(&b.url)).as_ref());
-            let x = self.s(38);
-            let w = r.right - x - self.s(10);
-            c.text(&b.title, &rect(x, y + self.s(3), w, self.s(18)), &self.fonts.ui, k.text, LEFT);
-            c.text(&b.url, &rect(x, y + self.s(20), w, self.s(16)), &self.fonts.small, k.dim, LEFT);
+            self.badge(&c, &b.url, &b.title, icon_x, y + self.s(12), self.s(16), self.logo(host_of(&b.url)).as_ref());
+            c.text(&b.title, &rect(text_x, y + self.s(3), text_w, self.s(18)), &self.fonts.ui, k.text, LEFT);
+            c.text(&b.url, &rect(text_x, y + self.s(20), text_w, self.s(16)), &self.fonts.small, k.dim, LEFT);
         }
         buf.copy_to(dc, 0, 0);
     }
@@ -2689,6 +2769,7 @@ impl App {
                         half("\u{F2B7}", if t.translated { "Tampilkan halaman asli" } else { "Terjemahkan" }, Cmd::Translate),
                         half("\u{E736}", "Mode Baca", Cmd::Reader),
                         half("\u{E8A7}", "Jendela kecil", Cmd::Pip),
+                        half("\u{E944}", "Mode mini kerja", Cmd::MiniMode),
                         half("\u{E714}", "Unduh media", Cmd::Media),
                         half("\u{E74E}", "Simpan", Cmd::SavePage),
                         Item { key: "Ctrl+P".into(), ..half("\u{E749}", "Cetak", Cmd::Print) },
@@ -3575,6 +3656,7 @@ impl App {
             }
             if at == 1 {
                 self.set.keys = keys::choose(i, new);
+                self.register_boss_hotkey(true);
                 self.save_settings();
             }
             self.close_pop();

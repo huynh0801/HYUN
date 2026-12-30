@@ -137,6 +137,10 @@ pub struct Settings {
     pub no_complete: bool,
     /// Size of Madify's own interface in percent; web pages have their own zoom.
     pub scale: u32,
+    /// Saved window position & size for Work Mini Mode (always-on-top compact viewer).
+    pub mini_place: Option<Place>,
+    /// Window opacity in Work Mini Mode (`255` = 100%, `217` ≈ 85%, `166` ≈ 65%).
+    pub mini_alpha: u8,
 }
 
 /// Buttons visible from the start: forward through extensions. History, Bookmarks, and Downloads follow when
@@ -196,6 +200,8 @@ impl Default for Settings {
             search_own: String::new(),
             no_complete: false,
             scale: 100,
+            mini_place: None,
+            mini_alpha: 255,
         }
     }
 }
@@ -954,6 +960,8 @@ mod tests {
         assert_eq!(s.eco_mode, crate::sysmem::EcoMode::Balanced);
         assert_eq!(s.sleep_secs, 30);
         assert_eq!(s.discard_min, 0);
+        assert!(s.mini_place.is_none());
+        assert_eq!(s.mini_alpha, 255);
         let perf = Settings { web_eco: true, eco_mode: crate::sysmem::EcoMode::Performance, ..Default::default() };
         let round: Settings = serde_json::from_str(&serde_json::to_string(&perf).unwrap()).unwrap();
         assert_eq!(round.eco_mode, crate::sysmem::EcoMode::Performance);

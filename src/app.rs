@@ -54,6 +54,8 @@ thread_local! {
     static FULL: Cell<bool> = const { Cell::new(false) };
     /// Interface size in percent, for the smallest window size: Windows asks for it before `APP` exists.
     static PERCENT: Cell<i32> = const { Cell::new(100) };
+    /// True while Work Mini Mode is active so `WM_GETMINMAXINFO` permits ultra-small sizes (`220x160`).
+    static MINI_FLAG: Cell<bool> = const { Cell::new(false) };
     /// Text color, background, and brush of the address box. Kept apart from `APP` because Windows also asks for
     /// them while `APP` is borrowed (the box would turn white if that failed).
     pub static EDIT_COLORS: Cell<(COLORREF, COLORREF, HBRUSH)> =
@@ -86,7 +88,7 @@ pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print, SavePage,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
-    Pip, SideTabs, Extensions, Reader, Translate, Media,
+    Pip, SideTabs, Extensions, Reader, Translate, Media, MiniMode, BossKey,
 }
 
 pub enum ExtEv {
@@ -331,6 +333,8 @@ pub enum Ev {
     MediaGo(crate::media::MediaItem, String, bool),
     /// The same, into a folder the user just chose.
     MediaTo(crate::media::MediaItem, String, bool, PathBuf),
+    /// Global Windows hotkey (Boss Key) pressed from any application.
+    BossToggle,
 }
 
 /// A file the user is asked to place.
@@ -406,7 +410,7 @@ pub const SEEK_ID: i32 = 2;
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Listen, SiteShield, Menu, Omni, Tool(u8),
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
-    Close, Max, Min, Meter, DouseBtn, EcoCycle, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
+    Close, Max, Min, MiniUrl, MiniAlpha, MiniExit, Meter, DouseBtn, EcoCycle, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
 }
 
@@ -830,6 +834,7 @@ pub struct App {
     /// Only set while drawing the bars. The native address edit keeps its theme colors.
     bar_ink: Option<Colors>,
     hits: Vec<(RECT, Hit)>,
+    mini_hits: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     /// What is being pressed, and whether it has been dragged: releasing it is then no longer a click.
@@ -855,6 +860,20 @@ pub struct App {
     page_full: bool,
     user_full: bool,
     windowed: Option<(isize, WINDOWPLACEMENT)>,
+    /// Floating 28px Work Mini Mode overlay bar (floats on top of WebView2 with zero layout shift).
+    mini_bar: HWND,
+    /// Work Mini Mode state: always-on-top ultra-compact floating window.
+    mini_mode: bool,
+    /// Inline address box expanded inside the 28px Work Mini Mode bar.
+    mini_url_open: bool,
+    /// Normal window placement saved before entering Work Mini Mode.
+    mini_saved: Option<WINDOWPLACEMENT>,
+    /// Manual zoom chosen by the user while in Work Mini Mode (`None` = auto-fit to compact width).
+    mini_zoom_override: Option<f64>,
+    /// True while hidden from screen & taskbar by the Global Boss Key.
+    boss_hidden: bool,
+    /// Tab IDs that were unmuted before Boss Key muted them, restored on unhide.
+    boss_muted_tabs: Vec<u64>,
     private_wall_override: bool,
     wall: Option<(String, Surface)>,
     /// Wallpaper key, client height, top strip and its average color for the toolbar text.
@@ -972,6 +991,37 @@ pub fn min_dpi(dpi: i32) -> i32 {
     dpi * PERCENT.get().max(100) / 100
 }
 
+/// Logical minimum window size (`(width, height)` at 96 DPI): `220x160` in Work Mini Mode, `480x360` normally.
+pub fn min_track_size() -> (i32, i32) {
+    if MINI_FLAG.get() { (220, 160) } else { (480, 360) }
+}
+
+/// True while Work Mini Mode is active (used by `wnd_proc` to block accidental maximize).
+pub fn is_mini_mode() -> bool {
+    MINI_FLAG.get()
+}
+
+/// Cycle Work Mini Mode window opacity (`100% -> 85% -> 65% -> 100%`).
+pub(super) fn next_mini_alpha(cur: u8) -> u8 {
+    match cur {
+        230..=255 => 217,
+        185..=229 => 166,
+        _ => 255,
+    }
+}
+
+/// Auto page zoom for Work Mini Mode based on logical window width (96 DPI), keeping desktop sites
+/// crisp and non-overlapping even at `220x160` without saving temporary zoom to `zoom.json`.
+pub(super) fn mini_zoom_for(logical_w: i32) -> f64 {
+    match logical_w {
+        ..=280 => 0.55,
+        281..=360 => 0.65,
+        361..=460 => 0.78,
+        461..=560 => 0.90,
+        _ => 1.0,
+    }
+}
+
 pub fn dispatch(ev: Ev) {
     QUEUE.with_borrow_mut(|q| q.push_back(ev));
     drain();
@@ -1061,8 +1111,8 @@ impl Startup {
         }
     }
 
-    pub fn open(self, hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) {
-        let mut app = App::new(hwnd, edit, popup, menu, dir, private, dpi, self.set, self.blocker);
+    pub fn open(self, hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, mini_bar: HWND, dir: PathBuf, private: bool, dpi: u32) {
+        let mut app = App::new(hwnd, edit, popup, menu, mini_bar, dir, private, dpi, self.set, self.blocker);
         if let Some((grab, lean, soft)) = self.kicked_env {
             app.grab = grab;
             app.lean = lean;
@@ -1075,7 +1125,7 @@ impl Startup {
 }
 
 impl App {
-    fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32, mut set: Settings, blocker: Option<std::thread::JoinHandle<Option<bool>>>) -> Self {
+    fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, mini_bar: HWND, dir: PathBuf, private: bool, dpi: u32, mut set: Settings, blocker: Option<std::thread::JoinHandle<Option<bool>>>) -> Self {
         let private_wall = if private { store::private_wallpaper(&dir) } else { None };
         let private_wall_override = private_wall.is_some();
         if let Some(w) = private_wall { set.wallpaper = w; }
@@ -1145,6 +1195,7 @@ impl App {
             edit_brush: HBRUSH::default(),
             bar_ink: None,
             hits: vec![],
+            mini_hits: vec![],
             hover: None,
             pressed: None,
             held: RECT::default(),
@@ -1165,6 +1216,13 @@ impl App {
             page_full: false,
             user_full: false,
             windowed: None,
+            mini_bar,
+            mini_mode: false,
+            mini_url_open: false,
+            mini_saved: None,
+            mini_zoom_override: None,
+            boss_hidden: false,
+            boss_muted_tabs: Vec::new(),
             private_wall_override,
             wall: None,
             bar_wall: None,
@@ -1231,6 +1289,7 @@ impl App {
         };
         lang::set(app.set.lang);
         keys::set(&app.set.keys);
+        app.register_boss_hotkey(false);
         engine::set_translate_cfg(&app.set.tr_lang, app.set.tr_quick);
         app.load_exts();
         app.set_edit_font();
@@ -1285,12 +1344,14 @@ impl App {
         self.mem = engine::memory_report(self.env.as_ref());
     }
 
-    /// True when the entire Rust chrome is invisible (minimized or fullscreen web page with no peek/sidebar),
+    /// True when the entire Rust chrome is invisible (minimized, Boss-hidden, or fullscreen/mini web page with bar auto-hidden),
     /// so we can skip animation timers and GDI+ `InvalidateRect` wakeups.
     fn chrome_hidden(&self) -> bool {
         self.minimized
-            || (self.full()
+            || self.boss_hidden
+            || ((self.full() || self.mini_mode)
                 && !self.peek
+                && !self.mini_url_open
                 && self.intro.is_none()
                 && self.tabs[self.active].shown
                 && self.tabs[self.active].page == Page::Web
@@ -1462,11 +1523,33 @@ impl App {
     fn sleepable(&self) -> usize {
         self.tabs.iter().filter(|t| t.can_sleep(&self.set.awake)).count()
     }
+    /// Hit test inside the floating 28px Work Mini Mode overlay bar: 1 = drag title, 3 = button or address field.
+    pub fn mini_strip_at(&self, x: i32, y: i32) -> u8 {
+        if !self.mini_mode || y < 0 || y >= self.s(28) {
+            return 0;
+        }
+        if self.mini_url_open {
+            let left_x = self.s(82);
+            let right_x = self.client_w() - self.s(80);
+            if x >= left_x && x < right_x {
+                return 3;
+            }
+        }
+        match self.mini_hits.iter().rev().find(|(r, _)| hit(r, x, y)).map(|h| h.1) {
+            None => 1,
+            Some(_) => 3,
+        }
+    }
+
+    pub fn is_mini_url_open(&self) -> bool {
+        self.mini_mode && self.mini_url_open
+    }
+
     /// What is on the tab bar at a point: 0 = not the tab bar, 1 = empty (for moving the window), 2 = the maximize
     /// button, 3 = another button.
     pub fn strip_at(&self, x: i32, y: i32) -> u8 {
-        // In full screen the window is not moved or resized; every click belongs to the application.
-        if self.full() || y >= self.s(if self.set.side_tabs { 48 } else { 40 }) - self.trim() {
+        // In full screen or Work Mini Mode (whose floating bar handles dragging), clicks go to the page.
+        if self.full() || self.mini_mode || y >= self.s(if self.set.side_tabs { 48 } else { 40 }) - self.trim() {
             return 0;
         }
         match self.find(x, y) {
@@ -1490,12 +1573,12 @@ impl App {
     fn full(&self) -> bool {
         self.page_full || self.user_full
     }
-    /// The toolbar is hidden: full screen without peeking, or during the welcome screens.
+    /// The toolbar is hidden: full screen or Work Mini Mode without hovering/address entry, or during the welcome screens.
     fn bar_hidden(&self) -> bool {
-        self.intro.is_some() || self.full() && !self.peek
+        self.intro.is_some() || (self.full() || self.mini_mode) && !self.peek && !self.mini_url_open
     }
     fn chrome_h(&self) -> i32 {
-        if self.bar_hidden() {
+        if self.bar_hidden() || self.mini_mode {
             0
         } else {
             self.base_h() + if self.bar_on() { self.s(if self.set.compact { 29 } else { 32 }) } else { 0 } + if self.news.is_some() { self.s(NOTICE) } else { 0 }
@@ -1516,7 +1599,7 @@ impl App {
     }
 
     fn bar_on(&self) -> bool {
-        self.set.bookmark_bar && !self.marks.is_empty() && (!self.set.bar_home || self.tabs[self.active].page == Page::Home)
+        !self.mini_mode && self.set.bookmark_bar && !self.marks.is_empty() && (!self.set.bar_home || self.tabs[self.active].page == Page::Home)
     }
 
     /// With vertical tabs, the toolbar moves up into the place of the tab bar.
@@ -1540,7 +1623,7 @@ impl App {
     }
     /// Width of the side tab bar. In narrow windows only its icons.
     fn side_w(&self, w: i32) -> i32 {
-        match self.set.side_tabs && !self.bar_hidden() {
+        match self.set.side_tabs && !self.bar_hidden() && !self.mini_mode {
             false => 0,
             true if self.set.side_shut => self.s(8),
             true if self.set.side_slim || w < self.s(760) => self.s(60),
@@ -1584,11 +1667,21 @@ impl App {
         self.set_edit_font();
     }
 
-    /// Give the page in tab `i` the zoom chosen earlier for its site.
+    fn target_mini_zoom(&self, client_w: i32) -> f64 {
+        let logical_w = (client_w * 96 / self.screen_dpi.max(96)).max(1);
+        self.mini_zoom_override.unwrap_or_else(|| mini_zoom_for(logical_w))
+    }
+
+    /// Give the page in tab `i` the zoom chosen earlier for its site (or compact auto-zoom in Work Mini Mode).
     fn fit_zoom(&self, i: usize) {
         let t = &self.tabs[i];
         if let Some(v) = &t.view {
-            v.zoom_to(self.zooms.get(host_of(&t.url)).copied().unwrap_or(1.0));
+            let z = if self.mini_mode {
+                self.target_mini_zoom(self.client_w())
+            } else {
+                self.zooms.get(host_of(&t.url)).copied().unwrap_or(1.0)
+            };
+            v.zoom_to(z);
         }
     }
 
@@ -1596,6 +1689,11 @@ impl App {
     fn keep_zoom(&mut self, i: usize) {
         let t = &self.tabs[i];
         let Some(z) = t.view.as_ref().map(|v| v.zoom_now()).filter(|_| t.page == Page::Web && t.burn.is_none() && t.url.starts_with("http")) else { return };
+        if self.mini_mode {
+            let auto = mini_zoom_for((self.client_w() * 96 / self.screen_dpi.max(96)).max(1));
+            self.mini_zoom_override = ((z - auto).abs() > 0.02).then_some(z);
+            return;
+        }
         let host = host_of(&t.url).to_string();
         let old = if (z - 1.0).abs() < 0.004 { self.zooms.remove(&host) } else { self.zooms.insert(host.clone(), z) };
         if (old.unwrap_or(1.0) - z).abs() < 0.004 {
@@ -1619,12 +1717,23 @@ impl App {
         self.place
     }
     fn save_place(&mut self) {
+        if self.mini_mode {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                let mp = Some(Place(wr.left, wr.top, wr.right, wr.bottom, false));
+                if mp != self.set.mini_place {
+                    self.set.mini_place = mp;
+                    self.save_settings();
+                }
+            }
+        }
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        // In full screen, the position from before it is the one remembered.
-        match &self.windowed {
-            Some((_, w)) => wp = *w,
-            None if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() => return,
-            None => {}
+        // In full screen or Work Mini Mode, remember the normal window position rather than the compact/full frame.
+        match (&self.windowed, &self.mini_saved) {
+            (Some((_, w)), _) => wp = *w,
+            (None, Some(w)) if self.mini_mode => wp = *w,
+            _ if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() => return,
+            _ => {}
         }
         let show = SHOW_WINDOW_CMD(wp.showCmd as i32);
         let big = show == SW_SHOWMAXIMIZED || show == SW_SHOWMINIMIZED && wp.flags.contains(WPF_RESTORETOMAXIMIZED);
@@ -1956,6 +2065,7 @@ impl App {
 
     fn navigate(&mut self, url: &str) {
         self.typed = false;
+        self.mini_url_open = false;
         self.cur().draft_url = None;
         self.hide_suggest();
         self.scroll = 0;
@@ -2314,7 +2424,7 @@ impl App {
         let mut paint = true;
         // Painting hover feedback and updating navigation buttons do not
         // change WebView bounds or the memory state of background tabs.
-        let layout = !matches!(ev, Ev::Anim | Ev::MouseLeave | Ev::Moved | Ev::Nav(..) | Ev::Inspector | Ev::Dom(_));
+        let mut layout = !matches!(ev, Ev::Anim | Ev::MouseLeave | Ev::Moved | Ev::Nav(..) | Ev::Inspector | Ev::Dom(_));
         match ev {
             Ev::EnvReady(Ok(env)) => {
                 crate::prof("env_ready");
@@ -2627,7 +2737,12 @@ impl App {
                 self.dl_poll();
             }
             Ev::PageFullscreen(id, on) => {
-                if self.tabs[self.active].id == id {
+                if self.mini_mode && on {
+                    if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
+                        v.exit_fullscreen();
+                    }
+                    paint = false;
+                } else if self.tabs[self.active].id == id {
                     self.page_full = on;
                 }
             }
@@ -2982,6 +3097,9 @@ impl App {
             }
             Ev::Moved => {
                 self.hide_suggest();
+                if self.mini_mode && (self.peek || self.mini_url_open) {
+                    self.sync_mini_bar();
+                }
                 if let Some(v) = &self.cur().view {
                     v.moved();
                 }
@@ -3201,7 +3319,7 @@ impl App {
             Ev::UrlTyped => {
                 self.typed = true;
                 let t = self.edit_text();
-                self.sugg = suggest(&t, &self.marks, &self.history, 7);
+                self.sugg = suggest(&t, &self.marks, &self.history, if self.mini_mode { 5 } else { 7 });
                 // Only after one more letter at the end: never while erasing, and not for pasted text.
                 let more = t.strip_prefix(self.last_typed.as_str()).is_some_and(|x| x.chars().count() == 1);
                 self.fill = if more && !self.set.no_complete { store::complete(&t, &self.marks, &self.history) } else { None };
@@ -3323,6 +3441,7 @@ impl App {
                 self.unfill();
                 if self.sugg.is_empty() {
                     self.typed = false;
+                    self.mini_url_open = false;
                     self.cur().draft_url = None;
                     self.shown_url.1 = "\0".into();
                     self.sync();
@@ -3345,7 +3464,13 @@ impl App {
                 }
                 paint = false;
             }
-            Ev::UrlBlur => self.hide_suggest(),
+            Ev::UrlBlur => {
+                self.hide_suggest();
+                if self.mini_mode && self.mini_url_open {
+                    self.mini_url_open = false;
+                }
+            }
+            Ev::BossToggle => self.toggle_boss_hide(),
             Ev::SuggestClick(y) => {
                 let i = (y / self.s(40)).max(0) as usize;
                 if let Some(b) = self.sugg.get(i) {
@@ -3420,11 +3545,25 @@ impl App {
                     let _ = GetClientRect(self.hwnd, &mut r);
                 }
                 let typing = unsafe { GetFocus() } == self.edit;
+                let dragging = self.peek && (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
                 let inside = p.x >= 0 && p.x < r.right;
-                let want = inside && p.y >= 0 && (p.y <= 1 || self.peek && p.y < self.chrome_h() + self.s(24))
-                    || self.peek && (typing || self.pop.is_some());
-                paint = want != self.peek;
+                let trigger = if self.mini_mode { self.s(14) } else { 1 };
+                let stay = if self.mini_mode { self.s(28) + self.s(12) } else { self.chrome_h() + self.s(24) };
+                let want = (self.mini_mode && self.mini_url_open)
+                    || (inside && p.y >= 0 && (p.y <= trigger || self.peek && p.y < stay))
+                    || self.peek && (typing || self.pop.is_some() || !self.sugg.is_empty() || dragging);
+                let changed = want != self.peek;
                 self.peek = want;
+                if self.mini_mode {
+                    if changed {
+                        self.sync_mini_bar();
+                    }
+                    paint = false;
+                    layout = false;
+                } else {
+                    paint = changed;
+                    layout = changed;
+                }
             }
             Ev::Key(k) => match VIRTUAL_KEY(k) {
                 VK_RIGHT if lang::rtl() => self.intro_go(1),
@@ -3497,6 +3636,9 @@ impl App {
         if paint && !self.chrome_hidden() {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
+        if paint && self.mini_mode && (self.peek || self.mini_url_open) && !self.boss_hidden && !self.minimized {
+            let _ = unsafe { InvalidateRect(Some(self.mini_bar), None, false) };
+        }
     }
 
     /// Turn the animation timer on or off as needed.
@@ -3523,9 +3665,9 @@ impl App {
         }
     }
 
-    /// Timers that only run when needed: downloads (3) and peeking in full screen (4).
+    /// Timers that only run when needed: downloads (3) and hover-peek in full screen / Work Mini Mode (4).
     fn side_timers(&mut self) {
-        let want = (self.dl_running(), self.user_full);
+        let want = (self.dl_running(), self.user_full || (self.mini_mode && !self.boss_hidden && !self.minimized));
         for (id, ms, on, was) in [(3, 250, want.0, self.timers.0), (4, 120, want.1, self.timers.1)] {
             unsafe {
                 if on && !was {
@@ -3646,6 +3788,11 @@ impl App {
                     self.user_full = false;
                     self.sync();
                 }
+                if self.mini_mode && !self.mini_url_open {
+                    self.mini_url_open = true;
+                    self.peek = true;
+                    self.sync_mini_bar();
+                }
                 self.focus_url();
             }
             Cmd::Reload => {
@@ -3736,6 +3883,7 @@ impl App {
             }
             Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::SavePage | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
                 let dark = self.dark;
+                let mini_auto = self.mini_mode.then(|| mini_zoom_for((self.client_w() * 96 / self.screen_dpi.max(96)).max(1)));
                 let t = self.cur();
                 match (t.page, &t.view) {
                     (Page::Web, Some(v)) => match c {
@@ -3745,9 +3893,15 @@ impl App {
                         Cmd::SavePage => v.save_page(),
                         Cmd::ZoomIn => v.zoom(0.1),
                         Cmd::ZoomOut => v.zoom(-0.1),
-                        _ => v.zoom(0.0),
+                        _ => match mini_auto {
+                            Some(z) => v.zoom_to(z),
+                            None => v.zoom(0.0),
+                        },
                     },
                     _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
+                }
+                if c == Cmd::ZoomReset {
+                    self.mini_zoom_override = None;
                 }
                 if matches!(c, Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset) {
                     self.keep_zoom(self.active);
@@ -3762,10 +3916,242 @@ impl App {
                 if self.page_full {
                     return;
                 }
+                if self.mini_mode {
+                    self.toggle_mini_mode();
+                }
                 self.set_full(!self.user_full);
             }
+            Cmd::MiniMode => self.toggle_mini_mode(),
+            Cmd::BossKey => self.toggle_boss_hide(),
             Cmd::Unfull => self.set_full(false),
             Cmd::Quit => self.quit(),
+        }
+    }
+
+    /// Register (or update) the system-wide Boss Key with Windows (`RegisterHotKey`).
+    /// Only one instance owns a global hotkey; private windows skip registration to avoid stealing it.
+    pub(super) fn register_boss_hotkey(&mut self, warn: bool) {
+        if self.private {
+            return;
+        }
+        let chord = keys::chord_for(Cmd::BossKey).unwrap_or(0);
+        if !crate::sync_boss_hotkey(self.hwnd, chord) && warn {
+            self.modals.push(Modal::Msg(tr("Pintasan sembunyikan cepat sedang dipakai aplikasi lain. Pilih kombinasi tombol lain di Pengaturan → Pintasan.").into()));
+        }
+    }
+
+    /// Enter or leave Work Mini Mode (always-on-top compact floating window with 28px chrome
+    /// and event-driven YouTube/TikTok viewport optimization).
+    fn toggle_mini_mode(&mut self) {
+        if self.intro.is_some() || self.boss_hidden {
+            return;
+        }
+        if !self.mini_mode {
+            if self.user_full || self.page_full {
+                self.user_full = false;
+                self.page_full = false;
+                self.apply_fullscreen();
+            }
+            let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+                self.mini_saved = Some(wp);
+            }
+            self.mini_mode = true;
+            self.mini_url_open = false;
+            self.mini_zoom_override = None;
+            self.peek = false;
+            MINI_FLAG.set(true);
+            engine::MINI_MODE.set(true);
+            let target = self.mini_target_rect();
+            unsafe {
+                if IsZoomed(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                }
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style & !(WS_MAXIMIZEBOX.0 as isize));
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                );
+            }
+            crate::set_window_alpha(self.hwnd, self.set.mini_alpha);
+            for i in 0..self.tabs.len() {
+                if let Some(v) = &self.tabs[i].view {
+                    if !v.suspended {
+                        v.sync_mini_mode(true);
+                        self.fit_zoom(i);
+                    }
+                }
+            }
+        } else {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                self.set.mini_place = Some(Place(wr.left, wr.top, wr.right, wr.bottom, false));
+                self.save_settings();
+            }
+            self.mini_mode = false;
+            self.mini_url_open = false;
+            self.mini_zoom_override = None;
+            self.peek = false;
+            MINI_FLAG.set(false);
+            engine::MINI_MODE.set(false);
+            crate::set_window_alpha(self.hwnd, 255);
+            unsafe {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style | (WS_MAXIMIZEBOX.0 as isize));
+                let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+                if let Some(wp) = self.mini_saved.take() {
+                    let _ = SetWindowPlacement(self.hwnd, &wp);
+                }
+            }
+            for i in 0..self.tabs.len() {
+                if let Some(v) = &self.tabs[i].view {
+                    if !v.suspended {
+                        v.sync_mini_mode(false);
+                        self.fit_zoom(i);
+                    }
+                }
+            }
+        }
+        self.sync();
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    fn mini_target_rect(&self) -> RECT {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) };
+        let work = mi.rcWork;
+        let max_w = (work.right - work.left) * 3 / 4;
+        let max_h = (work.bottom - work.top) * 3 / 4;
+        if let Some(Place(l, t, r, b, _)) = self.set.mini_place {
+            let rc = RECT { left: l, top: t, right: r, bottom: b };
+            let min_w = 220 * self.screen_dpi / 96;
+            let min_h = 160 * self.screen_dpi / 96;
+            let on_screen = !unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) }.is_invalid();
+            if on_screen && (r - l) >= min_w && (b - t) >= min_h && (r - l) <= max_w && (b - t) <= max_h {
+                return rc;
+            }
+        }
+        let w = (360 * self.screen_dpi / 96).min(work.right - work.left);
+        let h = (204 * self.screen_dpi / 96).min(work.bottom - work.top);
+        let pad = 20 * self.screen_dpi / 96;
+        RECT { left: work.right - w - pad, top: work.bottom - h - pad, right: work.right - pad, bottom: work.bottom - pad }
+    }
+
+    fn cycle_mini_alpha(&mut self) {
+        self.set.mini_alpha = next_mini_alpha(self.set.mini_alpha);
+        if self.mini_mode {
+            crate::set_window_alpha(self.hwnd, self.set.mini_alpha);
+            if self.peek || self.mini_url_open {
+                crate::set_window_alpha(self.mini_bar, self.set.mini_alpha);
+            }
+        }
+        self.save_settings();
+    }
+
+    /// Position, show, or hide the floating 28px Work Mini Mode overlay bar directly on top of WebView2
+    /// without altering WebView2's bounds (zero layout shift).
+    fn sync_mini_bar(&mut self) {
+        let want = self.mini_mode && !self.boss_hidden && !self.minimized && (self.peek || self.mini_url_open);
+        unsafe {
+            if want {
+                let mut r = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut r);
+                let bw = r.right.max(1);
+                let bh = self.s(28).max(1);
+                let mut pt = POINT { x: 0, y: 0 };
+                let _ = ClientToScreen(self.hwnd, &mut pt);
+                let _ = SetWindowPos(self.mini_bar, Some(HWND_TOPMOST), pt.x, pt.y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                crate::set_window_alpha(self.mini_bar, self.set.mini_alpha);
+                let left_x = self.s(82);
+                let mid_w = (bw - self.s(80) - left_x).max(0);
+                let show_edit = self.mini_url_open && mid_w >= self.s(40);
+                if show_edit {
+                    if GetParent(self.edit).ok() != Some(self.mini_bar) {
+                        let _ = SetParent(self.edit, Some(self.mini_bar));
+                    }
+                    let eh = self.s(19).min((bh - self.s(6)).max(1));
+                    let ew = (mid_w - self.s(12)).max(0);
+                    let ex = side_x(left_x + self.s(6), ew, bw);
+                    let ey = (bh - eh) / 2;
+                    let bounds = (ex, ey, ew, eh);
+                    if self.edit_bounds != Some(bounds) && SetWindowPos(self.edit, None, ex, ey, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+                        self.edit_bounds = Some(bounds);
+                    }
+                    if !IsWindowVisible(self.edit).as_bool() {
+                        let _ = ShowWindow(self.edit, SW_SHOWNA);
+                    }
+                } else if IsWindowVisible(self.edit).as_bool() {
+                    let _ = ShowWindow(self.edit, SW_HIDE);
+                }
+                let _ = InvalidateRect(Some(self.mini_bar), None, false);
+            } else {
+                if GetParent(self.edit).ok() == Some(self.mini_bar) {
+                    let _ = SetParent(self.edit, Some(self.hwnd));
+                    self.edit_bounds = None;
+                }
+                if IsWindowVisible(self.mini_bar).as_bool() {
+                    let _ = ShowWindow(self.mini_bar, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// Global Boss Key handler: instantly hides HYUN from screen & taskbar, mutes unmuted tabs,
+    /// and pauses active media; second press restores window, topmost/opacity, and prior mute state
+    /// while keeping videos safely paused.
+    fn toggle_boss_hide(&mut self) {
+        if !self.boss_hidden {
+            self.boss_hidden = true;
+            self.hide_suggest();
+            self.close_pop();
+            self.boss_muted_tabs.clear();
+            for t in &mut self.tabs {
+                if !t.muted {
+                    self.boss_muted_tabs.push(t.id);
+                    t.muted = true;
+                    if let Some(v) = &t.view {
+                        v.mute(true);
+                    }
+                }
+                if let Some(v) = &t.view {
+                    if !v.suspended && (t.shown || t.audio || t.protect().video_playing) {
+                        v.boss_pause();
+                    }
+                }
+            }
+            unsafe {
+                let _ = ShowWindow(self.mini_bar, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.drive();
+        } else {
+            self.boss_hidden = false;
+            let restore = std::mem::take(&mut self.boss_muted_tabs);
+            for tid in restore {
+                if let Some(i) = self.index(tid) {
+                    self.tabs[i].muted = false;
+                    if let Some(v) = &self.tabs[i].view {
+                        v.mute(false);
+                    }
+                }
+            }
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if self.minimized { SW_RESTORE } else { SW_SHOW });
+                if self.mini_mode {
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    crate::set_window_alpha(self.hwnd, self.set.mini_alpha);
+                }
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            self.sync();
+            self.drive();
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
     }
 
@@ -4108,6 +4494,9 @@ impl App {
         let resized = content != self.content && !self.minimized;
         if resized {
             self.content = content;
+            if self.mini_mode && self.mini_zoom_override.is_none() {
+                self.fit_zoom(self.active);
+            }
         }
         let web = self.web_rect(r.right);
         let (active, min, intro) = (self.active, self.minimized, self.intro.is_some());
@@ -4174,20 +4563,33 @@ impl App {
                 self.tracker.mark_trimmed(tab_id, now);
             }
         }
-        let o = self.omni_rect(r.right);
         let h = self.s(19);
-        let reserve = self.s(34) + self.omni_icons();
-        let w = (o.right - o.left - reserve - self.offer_w).max(0);
-        let x = side_x(o.left + self.s(34), w, r.right);
-        unsafe {
-            let y = o.top + (o.bottom - o.top - h) / 2;
-            let bounds = (x, y, w, h);
-            if self.edit_bounds != Some(bounds) && SetWindowPos(self.edit, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
-                self.edit_bounds = Some(bounds);
+        if self.mini_mode {
+            self.sync_mini_bar();
+        } else {
+            unsafe {
+                if GetParent(self.edit).ok() == Some(self.mini_bar) {
+                    let _ = SetParent(self.edit, Some(self.hwnd));
+                    self.edit_bounds = None;
+                }
+                if IsWindowVisible(self.mini_bar).as_bool() {
+                    let _ = ShowWindow(self.mini_bar, SW_HIDE);
+                }
             }
+            let o = self.omni_rect(r.right);
+            let reserve = self.s(34) + self.omni_icons();
+            let ew = (o.right - o.left - reserve - self.offer_w).max(0);
+            let ex = side_x(o.left + self.s(34), ew, r.right);
+            let ey = o.top + (o.bottom - o.top - h) / 2;
             let want = !self.bar_hidden();
-            if IsWindowVisible(self.edit).as_bool() != want && !min {
-                let _ = ShowWindow(self.edit, if want { SW_SHOWNA } else { SW_HIDE });
+            unsafe {
+                let bounds = (ex, ey, ew, h);
+                if self.edit_bounds != Some(bounds) && SetWindowPos(self.edit, None, ex, ey, ew, h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+                    self.edit_bounds = Some(bounds);
+                }
+                if IsWindowVisible(self.edit).as_bool() != want && !min {
+                    let _ = ShowWindow(self.edit, if want { SW_SHOWNA } else { SW_HIDE });
+                }
             }
         }
         // The words typed on one page do not search the other one.
@@ -4341,11 +4743,33 @@ impl App {
         let mut r = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut r);
-            let o = self.omni_rect(r.right);
-            let mut p = POINT { x: side_x(o.left, o.right - o.left, r.right), y: o.bottom + self.s(2) };
+            let (mut x, mut y, w) = if self.mini_mode {
+                let pad = self.s(4);
+                let w = (r.right - pad * 2).max(self.s(212));
+                (pad, self.s(28) + self.s(2), w)
+            } else {
+                let o = self.omni_rect(r.right);
+                let w = o.right - o.left;
+                (side_x(o.left, w, r.right), o.bottom + self.s(2), w)
+            };
+            let mut p = POINT { x, y };
             let _ = ClientToScreen(self.hwnd, &mut p);
             let h = self.s(40) * self.sugg.len() as i32;
-            let _ = SetWindowPos(self.popup, Some(HWND_TOP), p.x, p.y, o.right - o.left, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if self.mini_mode {
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                    let wk = mi.rcWork;
+                    x = p.x.clamp(wk.left, (wk.right - w).max(wk.left));
+                    y = if p.y + h > wk.bottom {
+                        (p.y - self.s(28) - h - self.s(4)).max(wk.top)
+                    } else {
+                        p.y
+                    };
+                    p = POINT { x, y };
+                }
+            }
+            let z = if self.mini_mode { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let _ = SetWindowPos(self.popup, Some(z), p.x, p.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = InvalidateRect(Some(self.popup), None, false);
         }
     }
@@ -4359,6 +4783,11 @@ impl App {
     // ---- mouse ----
 
     fn find(&self, x: i32, y: i32) -> Option<Hit> {
+        if self.mini_mode && (self.peek || self.mini_url_open) && y >= 0 && y < self.s(28) {
+            if let Some(h) = self.mini_hits.iter().rev().find(|(r, _)| hit(r, x, y)).map(|h| h.1) {
+                return Some(h);
+            }
+        }
         self.hits.iter().rev().find(|(r, _)| hit(r, x, y)).map(|h| h.1)
     }
 
@@ -4590,6 +5019,18 @@ impl App {
             Hit::AddMark => self.open_add_mark(),
             Hit::Group(g) => self.handle(Ev::Collapse(g)),
             Hit::Close => self.command(Cmd::Quit),
+            Hit::MiniUrl => {
+                self.mini_url_open = !self.mini_url_open;
+                self.peek = self.mini_url_open;
+                self.sync_mini_bar();
+                if self.mini_url_open {
+                    self.focus_url();
+                } else {
+                    self.focus_content();
+                }
+            }
+            Hit::MiniAlpha => self.cycle_mini_alpha(),
+            Hit::MiniExit => self.toggle_mini_mode(),
             Hit::Max if self.user_full => self.set_full(false),
             Hit::Max | Hit::Min => unsafe {
                 let how = match h {
@@ -5289,5 +5730,22 @@ mod tests {
         }
         assert!(Page::from_url("madify://ngawur") == Page::Home);
         assert_eq!(cr(0x112233).0, 0x332211);
+    }
+
+    #[test]
+    fn mini_mode_opacity_and_track_size_behave_cleanly() {
+        assert_eq!(next_mini_alpha(255), 217);
+        assert_eq!(next_mini_alpha(217), 166);
+        assert_eq!(next_mini_alpha(166), 255);
+        assert_eq!(mini_zoom_for(240), 0.55);
+        assert_eq!(mini_zoom_for(340), 0.65);
+        assert_eq!(mini_zoom_for(420), 0.78);
+        assert_eq!(mini_zoom_for(520), 0.90);
+        assert_eq!(mini_zoom_for(800), 1.0);
+        MINI_FLAG.set(false);
+        assert_eq!(min_track_size(), (480, 360));
+        MINI_FLAG.set(true);
+        assert_eq!(min_track_size(), (220, 160));
+        MINI_FLAG.set(false);
     }
 }

@@ -28,6 +28,8 @@ thread_local! {
     pub static ASK: Cell<bool> = const { Cell::new(false) };
     /// Sites without a dark mode are darkened.
     pub static NIGHT: Cell<bool> = const { Cell::new(false) };
+    /// Work Mini Mode is active: compact CSS is applied to YouTube / TikTok pages.
+    pub static MINI_MODE: Cell<bool> = const { Cell::new(false) };
     /// Target language for translation, and whether quick translation of selected text is on.
     static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), false)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -641,6 +643,8 @@ pub struct View {
     /// The same, for the script that holds back autoplay.
     still: Slot,
     shield: Slot,
+    /// Installed Work Mini Mode script id, removed cleanly on exit.
+    mini: Slot,
     /// Site whose pages are dark on their own, so they are not darkened again. Empty: none.
     unlit: Slot,
     /// The next navigation was asked for by Madify itself: the address box, a bookmark, a new tab.
@@ -737,7 +741,7 @@ impl View {
 
     pub fn new_with_shield(ctl: ICoreWebView2Controller, env: &Env, id: u64, shield_dir: Option<&Path>) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, listen: Listen::Fresh, suspended: false, suspending: false, low_memory: false, bounds: Cell::new(None), armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), shield: Default::default(), unlit: Default::default(), ours: Default::default() };
+        let v = Self { ctl, web, listen: Listen::Fresh, suspended: false, suspending: false, low_memory: false, bounds: Cell::new(None), armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), shield: Default::default(), mini: Default::default(), unlit: Default::default(), ours: Default::default() };
         // Cold-profile zero-gap dual-layer shield:
         // Arm the full in-memory Rust EasyList/EasyPrivacy domain filter (`hosts.txt`) immediately
         // before hooking `WebResourceRequested` so request #1 of page #1 is 100% protected while
@@ -756,6 +760,9 @@ impl View {
             v.night();
         }
         v.paper(LOOK.get().1);
+        if id != POP_ID && MINI_MODE.get() {
+            v.sync_mini_mode(true);
+        }
         Ok(v)
     }
 
@@ -1490,6 +1497,24 @@ impl View {
     pub fn still_script(&self) {
         self.swap_script(&self.still, STILL.get().then(|| STILL_JS.to_string()), || {});
     }
+    /// Apply or remove Work Mini Mode compact CSS for YouTube/TikTok on both the current document
+    /// and future navigations in this tab.
+    pub fn sync_mini_mode(&self, on: bool) {
+        self.swap_script(&self.mini, on.then(|| MINI_CSS_JS.to_string()), || {});
+        let js = if on { MINI_CSS_JS } else { MINI_CSS_OFF_JS };
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(js), &done) };
+    }
+    /// Immediately pause active HTML5 `<video>` / `<audio>` elements when Boss Key hides HYUN.
+    pub fn boss_pause(&self) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(BOSS_PAUSE_JS), &done) };
+    }
+    /// Cancel HTML5 fullscreen if a page (e.g. YouTube double-click) tries to enter fullscreen in Work Mini Mode.
+    pub fn exit_fullscreen(&self) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.ExecuteScript(windows::core::w!("try{if(document.fullscreenElement)document.exitFullscreen()}catch{}"), &done) };
+    }
     /// This tab's first page. When videos are held back, the page waits until the script is registered
     /// (`Ev::First`), because a page opened earlier would not be held.
     pub fn first(&self, id: u64, url: &str) {
@@ -1619,6 +1644,9 @@ impl View {
                 self.suspended = false;
                 self.suspending = false;
                 let _ = self.ctl.SetIsVisible(true);
+                if self.mini.borrow().is_empty() == MINI_MODE.get() {
+                    self.sync_mini_mode(MINI_MODE.get());
+                }
                 return;
             }
             let _ = self.ctl.SetIsVisible(on);
@@ -2327,6 +2355,150 @@ const KEYS_JS: &str = r#"(()=>{const w=window.chrome&&chrome.webview;if(!w)retur
 addEventListener('keydown',e=>{if(!e.isTrusted||e.repeat||!e.ctrlKey||e.shiftKey||e.altKey||e.metaKey||e.keyCode!==83)return;
 const last=x=>{if(x===e&&!e.defaultPrevented){e.preventDefault();send({__madify_save:1})}};
 addEventListener('keydown',last);setTimeout(()=>removeEventListener('keydown',last))},true)})()"#;
+
+/// Event-driven compact layout CSS for Work Mini Mode on YouTube (Home/Search/Watch/Shorts) and TikTok.
+/// Uses zero polling and zero MutationObserver; removes all injected styles and tags cleanly on `MINI_CSS_OFF_JS`.
+const MINI_CSS_JS: &str = r#"(()=>{try{
+const ID='hyun-mini-style';
+const untag=()=>{
+  if(!document.querySelectorAll)return;
+  for(const el of document.querySelectorAll('[data-hyun-mini-hide]'))el.removeAttribute('data-hyun-mini-hide');
+  for(const el of document.querySelectorAll('[data-hyun-mini-full]'))el.removeAttribute('data-hyun-mini-full');
+};
+const tagTikTok=()=>{
+  untag();
+  if(!document.querySelectorAll||typeof getComputedStyle!=='function')return;
+  const vw=window.innerWidth||0,vh=window.innerHeight||0;
+  if(!vw||!vh)return;
+  for(const el of document.querySelectorAll('div,nav,aside,section')){
+    if(!el||!el.getBoundingClientRect)continue;
+    const r=el.getBoundingClientRect();
+    if(r.width>=44&&r.width<=Math.min(260,vw*0.48)&&r.left<=6&&r.height>=vh*0.45){
+      const cs=getComputedStyle(el);
+      if((cs.position==='fixed'||cs.position==='sticky'||r.top<=80)&&(el.tagName==='NAV'||el.tagName==='ASIDE'||(el.querySelector&&el.querySelector('a[href="/"],a[href*="/foryou"],a[href*="/explore"],a[aria-label*="TikTok"],[data-e2e*="nav"],[data-e2e*="tiktok-logo"]')))){
+        el.setAttribute('data-hyun-mini-hide','1');
+      }
+    }
+    if(r.width>=vw*0.45){
+      const cs=getComputedStyle(el);
+      const ml=parseFloat(cs.marginLeft)||0,pl=parseFloat(cs.paddingLeft)||0;
+      if((ml>=44&&ml<=280)||(pl>=44&&pl<=280)){
+        el.setAttribute('data-hyun-mini-full','1');
+      }
+    }
+  }
+};
+const apply=()=>{
+  const h=(location.hostname||'').toLowerCase(),p=location.pathname||'';
+  let css='';
+  let isTT=false;
+  if(/(^|\.)youtube\.com$/.test(h)){
+    if(/^\/watch/.test(p)){
+      css='#masthead-container,#frosted-glass,#comments,#chat,ytd-mini-guide-renderer,tp-yt-app-drawer,#guide,ytd-miniplayer,ytd-merch-shelf-renderer,#bottom-row.ytd-watch-metadata,ytd-watch-metadata #description{display:none!important}'
+        +'html,body{margin:0!important;padding:0!important;overflow-x:hidden!important;overflow-y:auto!important}'
+        +'ytd-app{--ytd-toolbar-height:0px!important;--ytd-masthead-height:0px!important;--ytd-mini-guide-width:0px!important}'
+        +'#page-manager,ytd-watch-flexy{margin:0!important;padding:0!important}'
+        +'#columns.ytd-watch-flexy{display:flex!important;flex-direction:column!important;margin:0!important;padding:0!important;max-width:100vw!important}'
+        +'#primary.ytd-watch-flexy,#primary-inner,#secondary.ytd-watch-flexy,#secondary-inner{width:100vw!important;max-width:100vw!important;min-width:0!important;margin:0!important;padding:0!important}'
+        +'#full-bleed-container:not(:has(#movie_player)),#player-full-bleed-container:not(:has(#movie_player)),#player.ytd-watch-flexy:not(:has(#movie_player)){display:none!important;height:0!important;min-height:0!important}'
+        +'#full-bleed-container:has(#movie_player),#player-full-bleed-container:has(#movie_player),#player.ytd-watch-flexy:has(#movie_player),#player-container-outer:has(#movie_player),#player-container-inner:has(#movie_player),#player-container:has(#movie_player),#ytd-player:has(#movie_player),#ytd-player>#container:has(#movie_player),#movie_player{width:100vw!important;max-width:100vw!important;min-width:0!important;height:100vh!important;min-height:100vh!important;max-height:100vh!important;margin:0!important;padding:0!important;position:relative!important;left:0!important;top:0!important;border-radius:0!important;transform:none!important;contain:none!important;overflow:hidden!important;background:#000!important}'
+        +'#movie_player .html5-video-container{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;overflow:hidden!important}'
+        +'#movie_player video.html5-main-video,#movie_player video{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;left:0!important;top:0!important;object-fit:cover!important}'
+        +'#movie_player .ytp-right-controls,#movie_player .ytp-right-controls-left,#movie_player .ytp-right-controls-right,#movie_player .ytp-chrome-top,#movie_player .ytp-gradient-top,#movie_player .ytp-ce-element,#movie_player .iv-branding{display:none!important}'
+        +'#movie_player:not(:hover) .ytp-chrome-bottom,#movie_player:not(:hover) .ytp-gradient-bottom{opacity:0!important;pointer-events:none!important}'
+        +'#below.ytd-watch-flexy{margin:0!important;padding:6px 8px!important}'
+        +'ytd-watch-metadata{margin:0 0 6px 0!important;padding:0!important}'
+        +'ytd-watch-metadata h1{font-size:14px!important;line-height:1.25!important}'
+        +'#related{margin:0!important;padding:4px 8px!important}';
+    }else if(/^\/shorts/.test(p)){
+      css='#masthead-container,#frosted-glass,ytd-mini-guide-renderer,tp-yt-app-drawer,#guide,ytd-miniplayer{display:none!important}'
+        +'#page-manager{margin-top:0!important;margin-left:0!important}'
+        +'ytd-shorts,#shorts-container{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;padding:0!important;margin:0!important}'
+        +'ytd-reel-video-renderer{height:100vh!important;max-height:100vh!important}';
+    }else{
+      css='ytd-mini-guide-renderer,tp-yt-app-drawer,#guide,#guide-button,#end,#voice-search-button,#country-code,#frosted-glass,ytd-feed-filter-chip-bar-renderer,#chips-wrapper,#header.ytd-rich-grid-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer{display:none!important;height:0!important}'
+        +'ytd-app{--ytd-toolbar-height:34px!important;--ytd-masthead-height:34px!important;--ytd-mini-guide-width:0px!important}'
+        +'#masthead-container,ytd-masthead,#container.ytd-masthead{height:34px!important;min-height:34px!important;max-height:34px!important}'
+        +'#container.ytd-masthead{padding:0 6px!important;gap:4px!important}'
+        +'#start.ytd-masthead{margin:0!important;flex:0 0 auto!important}'
+        +'#center.ytd-masthead{margin:0 4px!important;flex:1 1 auto!important;min-width:0!important}'
+        +'ytd-searchbox,#search-form{margin:0!important;max-width:100%!important}'
+        +'#page-manager,ytd-app{margin-left:0!important}'
+        +'#page-manager{margin-top:34px!important;padding-top:0!important}'
+        +'ytd-browse,ytd-two-column-browse-results-renderer,#primary.ytd-two-column-browse-results-renderer,ytd-rich-grid-renderer,#contents.ytd-rich-grid-renderer{margin-top:0!important;padding-top:0!important}'
+        +'ytd-rich-grid-renderer{--ytd-rich-grid-items-per-row:2!important;--ytd-rich-grid-item-margin:6px!important;--ytd-rich-grid-gutter-margin:6px!important}'
+        +'ytd-rich-item-renderer{margin-bottom:8px!important}';
+    }
+  }else if(/(^|\.)tiktok\.com$/.test(h)){
+    isTT=true;
+    const isExplore=/^\/explore/.test(p);
+    css='[data-hyun-mini-hide="1"],[class*="DivHeaderContainer"],[class*="HeaderContainer"],[data-e2e="nav-side-bar"],[class*="SideNav"],[class*="side-nav"],[class*="DivSideNav"],[class*="DivLeftContainer"],[class*="DivBanner"],[class*="DivPromoBanner"],[class*="DivFooter"],[class*="DivFloatingButton"],[class*="DivFixedBottom"],[class*="DivNavigationContainer"],[class*="DivGetApp"],[data-e2e="ad-cta"],aside{display:none!important}'
+      +'html,body,#app,[data-hyun-mini-full="1"],[class*="DivBodyContainer"],[class*="DivMainContainer"],[class*="DivColumnListContainer"],[class*="DivOneColumnContainer"],[id^="main-content-"],main{margin:0!important;padding:0!important;left:0!important;width:100vw!important;max-width:100vw!important;gap:0!important}'
+      +(isExplore
+        ? '[class*="CategoryList"],[data-e2e="explore-category-list"]{padding:2px 4px!important;margin:0!important;min-height:0!important}video{max-width:100vw!important;max-height:100vh!important;object-fit:cover!important}'
+        : 'html,body,#app{background:#000!important}'
+          +'article:has(video),[data-e2e="recommend-list-item-container"],article:has(video) div:has(video),[data-e2e="recommend-list-item-container"] div:has(video){margin:0!important;padding:0!important;left:0!important;top:0!important;width:100vw!important;max-width:100vw!important;height:100vh!important;min-height:100vh!important;max-height:100vh!important;border-radius:0!important;box-sizing:border-box!important}'
+          +'video{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;max-width:100vw!important;max-height:100vh!important;object-fit:cover!important}'
+          +'[data-e2e="video-desc"],[data-e2e="video-author-uniqueid"],[data-e2e="browse-username"],[data-e2e="video-music"],[data-e2e="browse-music"],[data-e2e="feed-follow"],[data-e2e="ad-cta"],button[data-e2e*="follow"],div:has(>a[href^="/@"]):not(:has(video)):not(:has([data-e2e="like-icon"])),div:has([data-e2e="video-desc"]):not(:has(video)):not(:has([data-e2e="like-icon"])),div:has([data-e2e="video-author-uniqueid"]):not(:has(video)):not(:has([data-e2e="like-icon"])),div:has([data-e2e="video-music"]):not(:has(video)):not(:has([data-e2e="like-icon"])){display:none!important}'
+          +'body:not(:hover) article:has(video) *:not(video):not(:has(video)),body:not(:hover) [data-e2e="recommend-list-item-container"] *:not(video):not(:has(video)){opacity:0!important;pointer-events:none!important;transition:opacity .15s ease!important}'
+          +'body:hover article:has(video) *:not(video):not(:has(video)),body:hover [data-e2e="recommend-list-item-container"] *:not(video):not(:has(video)){transition:opacity .15s ease!important}');
+  }
+  const cur=document.getElementById(ID);
+  if(!css){untag();if(cur)cur.remove();return;}
+  const el=cur||document.createElement('style');
+  el.id=ID;el.textContent=css;
+  if(!cur)(document.head||document.documentElement).appendChild(el);
+  if(isTT){tagTikTok();if(typeof clearTimeout==='function')clearTimeout(window.__hyunMiniT);if(typeof setTimeout==='function')window.__hyunMiniT=setTimeout(tagTikTok,700);} else untag();
+  if(typeof Event==='function'&&typeof dispatchEvent==='function')dispatchEvent(new Event('resize'));
+};
+const stopDbl=e=>{
+  if(e&&e.target&&typeof e.target.closest==='function'&&e.target.closest('#movie_player,video,.html5-video-player')){
+    e.preventDefault();e.stopImmediatePropagation();
+  }
+};
+if(window.__hyunMiniDbl){removeEventListener('dblclick',window.__hyunMiniDbl,true);}
+window.__hyunMiniDbl=stopDbl;
+addEventListener('dblclick',stopDbl,true);
+if(window.__hyunMiniFn){
+  removeEventListener('yt-navigate-finish',window.__hyunMiniFn);
+  removeEventListener('popstate',window.__hyunMiniFn);
+  removeEventListener('hashchange',window.__hyunMiniFn);
+  removeEventListener('load',window.__hyunMiniFn);
+}
+window.__hyunMiniFn=apply;
+addEventListener('yt-navigate-finish',apply);
+addEventListener('popstate',apply);
+addEventListener('hashchange',apply);
+addEventListener('load',apply);
+apply();
+}catch{}})()"#;
+
+/// Cleanly removes Work Mini Mode compact CSS, structural tags, and navigation listeners.
+const MINI_CSS_OFF_JS: &str = r#"(()=>{try{
+if(typeof clearTimeout==='function')clearTimeout(window.__hyunMiniT);delete window.__hyunMiniT;
+if(window.__hyunMiniDbl){removeEventListener('dblclick',window.__hyunMiniDbl,true);delete window.__hyunMiniDbl;}
+const el=document.getElementById('hyun-mini-style');
+if(el)el.remove();
+if(document.querySelectorAll){
+  for(const n of document.querySelectorAll('[data-hyun-mini-hide]'))n.removeAttribute('data-hyun-mini-hide');
+  for(const n of document.querySelectorAll('[data-hyun-mini-full]'))n.removeAttribute('data-hyun-mini-full');
+}
+if(window.__hyunMiniFn){
+  removeEventListener('yt-navigate-finish',window.__hyunMiniFn);
+  removeEventListener('popstate',window.__hyunMiniFn);
+  removeEventListener('hashchange',window.__hyunMiniFn);
+  removeEventListener('load',window.__hyunMiniFn);
+  delete window.__hyunMiniFn;
+}
+if(typeof Event==='function'&&typeof dispatchEvent==='function')dispatchEvent(new Event('resize'));
+}catch{}})()"#;
+
+/// Pauses any playing HTML5 video or audio elements when Boss Key hides the browser.
+const BOSS_PAUSE_JS: &str = r#"(()=>{try{
+for(const m of document.querySelectorAll('video,audio')){
+  if(m&&!m.paused&&typeof m.pause==='function')m.pause();
+}
+}catch{}})()"#;
 
 /// Privacy-preserving, event-driven boolean guard for unsaved edits, uploads, WebRTC/camera/mic calls,
 /// and active video playback. Tracks dirty controls per-form so submitting form B never wipes unsaved

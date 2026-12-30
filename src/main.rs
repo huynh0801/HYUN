@@ -45,8 +45,36 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("MadifyJendela");
 const POPUP: PCWSTR = w!("MadifySaran");
 const MENU: PCWSTR = w!("MadifyMenu");
+const MINIBAR: PCWSTR = w!("MadifyMiniBar");
 pub const EXTWIN: PCWSTR = w!("MadifyEkstensi");
 const COPY_ID: usize = 0x4d414459;
+pub const BOSS_HOTKEY_ID: i32 = 0x4859;
+
+/// Register (or update) the Windows global hotkey used to hide/restore HYUN from any app.
+pub fn sync_boss_hotkey(hwnd: HWND, chord: u32) -> bool {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), BOSS_HOTKEY_ID);
+        let Some((mods, vk)) = keys::to_hotkey(chord) else { return false };
+        RegisterHotKey(Some(hwnd), BOSS_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk).is_ok()
+    }
+}
+
+/// Apply window opacity (`255` removes `WS_EX_LAYERED` so normal mode has zero compositor overhead).
+pub fn set_window_alpha(hwnd: HWND, alpha: u8) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if alpha >= 255 {
+            if ex & (WS_EX_LAYERED.0 as isize) != 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+            }
+        } else {
+            if ex & (WS_EX_LAYERED.0 as isize) == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+}
 
 fn main() {
     let mut private = false;
@@ -219,6 +247,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     prof("gfx_ready");
     RegisterClassW(&WNDCLASSW { lpszClassName: POPUP, lpfnWndProc: Some(popup_proc), style: CS_DROPSHADOW, ..base });
     RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: CS_DROPSHADOW, ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: MINIBAR, lpfnWndProc: Some(mini_bar_proc), ..base });
     RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
     if private {
         for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
@@ -241,12 +270,15 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     let menu = CreateWindowExW(
         WS_EX_TOOLWINDOW, MENU, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
     )?;
+    let mini_bar = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST, MINIBAR, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
+    )?;
     let round = DWMWCP_ROUND;
     for w in [popup, menu] {
         let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
     }
     // A tab has to exist first: ShowWindow triggers WM_SIZE immediately.
-    startup.open(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
+    startup.open(hwnd, edit, popup, menu, mini_bar, dir, private, GetDpiForWindow(hwnd));
     prof("app_open");
     let big = APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
         let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
@@ -508,6 +540,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         app::WM_NOTE => dispatch(note::from_window(wp.0, lp.0)),
         app::WM_SYNC => dispatch(Ev::SyncDone),
         app::WM_UPDATE => dispatch(Ev::Update),
+        WM_HOTKEY if wp.0 as i32 == BOSS_HOTKEY_ID => dispatch(Ev::BossToggle),
         WM_KEYDOWN => dispatch(Ev::Key(wp.0 as u16)),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -577,6 +610,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             dispatch(Ev::MouseLeave);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        WM_NCLBUTTONDBLCLK if app::is_mini_mode() => return LRESULT(0),
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_MAXIMIZE as usize && app::is_mini_mode() => return LRESULT(0),
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
             let (x, y) = client_xy(hwnd, lp);
             dispatch(Ev::MouseDown(x, y, 0));
@@ -631,7 +666,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_GETMINMAXINFO => {
             let d = app::min_dpi(GetDpiForWindow(hwnd).max(96) as i32);
-            (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 480 * d / 96, y: 360 * d / 96 };
+            let (mw, mh) = app::min_track_size();
+            (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: mw * d / 96, y: mh * d / 96 };
         }
         WM_COPYDATA => {
             let c = &*(lp.0 as *const COPYDATASTRUCT);
@@ -644,6 +680,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ENDSESSION => dispatch(Ev::Save),
         WM_CLOSE => dispatch(Ev::Cmd(app::Cmd::Quit)),
         WM_DESTROY => {
+            let _ = UnregisterHotKey(Some(hwnd), BOSS_HOTKEY_ID);
             for id in 1..=6 {
                 let _ = KillTimer(Some(hwnd), id);
             }
@@ -676,6 +713,63 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_SHOWWINDOW if lp.0 == SW_PARENTOPENING.0 as isize => LRESULT(0), // suggestions do not come back
         WM_LBUTTONDOWN => {
             dispatch(Ev::SuggestClick(xy(lp).1));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Floating 28px Work Mini Mode bar that overlays the top of the video without resizing WebView2.
+unsafe extern "system" fn mini_bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            APP.with(|a| {
+                if let Ok(mut a) = a.try_borrow_mut() {
+                    if let Some(a) = a.as_mut() {
+                        a.paint_mini_bar(dc);
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CTLCOLOREDIT => edit_colors(hwnd, msg, wp, lp),
+        WM_COMMAND => SendMessageW(MAIN.get(), WM_COMMAND, Some(wp), Some(lp)),
+        WM_MOUSEACTIVATE => {
+            let want_act = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.is_mini_url_open())).unwrap_or(false));
+            LRESULT(if want_act { MA_ACTIVATE } else { MA_NOACTIVATE } as isize)
+        }
+        WM_LBUTTONDBLCLK => LRESULT(0),
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut t);
+            let (x, y) = at_xy(hwnd, lp);
+            dispatch(Ev::MouseMove(x, y, wp.0 & 1 != 0));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            dispatch(Ev::MouseLeave);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = at_xy(hwnd, lp);
+            let strip = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|x_app| x_app.mini_strip_at(x, y))).unwrap_or(0));
+            if strip == 1 {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(MAIN.get(), WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+            } else {
+                SetCapture(hwnd);
+                dispatch(Ev::MouseDown(x, y, 0));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let (x, y) = at_xy(hwnd, lp);
+            dispatch(Ev::MouseUp(x, y));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
